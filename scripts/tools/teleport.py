@@ -248,24 +248,28 @@ class TeleportRunner:
         if post_ms > 0:
             time.sleep(post_ms / 1000.0)
 
+    def _to_client(self, x: int, y: int) -> tuple[int, int]:
+        """Convert grabber-native pixels to 2560x1440 logical client coords (works in both windowed and 4K borderless)."""
+        return int(round(x / self.sx)), int(round(y / self.sy))
+
     def click(self, x: int, y: int, post_ms: int = 400):
         self.ensure_safe()
-        lx, ly = nav_ctrl.screen_to_client(int(x), int(y))
+        lx, ly = self._to_client(int(x), int(y))
         nav_ctrl.click_at(lx, ly, btn="left", hold_ms=65)
         if post_ms > 0:
             time.sleep(post_ms / 1000.0)
 
     def drag(self, x1: int, y1: int, x2: int, y2: int, dur_ms: int = 320, post_ms: int = 300):
         self.ensure_safe()
-        a = nav_ctrl.screen_to_client(int(x1), int(y1))
-        b = nav_ctrl.screen_to_client(int(x2), int(y2))
+        a = self._to_client(int(x1), int(y1))
+        b = self._to_client(int(x2), int(y2))
         nav_ctrl.drag_mouse(a[0], a[1], b[0], b[1], dur_ms=dur_ms)
         if post_ms > 0:
             time.sleep(post_ms / 1000.0)
 
     def scroll_at(self, x: int, y: int, delta: int, repeats: int = 1, gap_ms: int = 70, post_ms: int = 280):
         self.ensure_safe()
-        lx, ly = nav_ctrl.screen_to_client(int(x), int(y))
+        lx, ly = self._to_client(int(x), int(y))
         nav_ctrl.move_to(lx, ly)
         time.sleep(0.05)
         for _ in range(max(1, repeats)):
