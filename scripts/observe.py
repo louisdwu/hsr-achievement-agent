@@ -15,6 +15,7 @@ Usage:
 """
 import argparse
 import ctypes
+import ctypes.wintypes
 import json
 import math
 import os
@@ -45,6 +46,25 @@ try:
     ctypes.windll.user32.SetProcessDPIAware()
 except Exception:
     pass
+
+
+def grab_game_or_screen(is_game: bool) -> Image.Image:
+    """Capture the Star Rail client area when windowed; fall back to full screen."""
+    if is_game:
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetForegroundWindow()
+            if hwnd:
+                rect = ctypes.wintypes.RECT()
+                if user32.GetClientRect(hwnd, ctypes.byref(rect)):
+                    w = rect.right - rect.left
+                    h = rect.bottom - rect.top
+                    pt = ctypes.wintypes.POINT(0, 0)
+                    if w > 0 and h > 0 and user32.ClientToScreen(hwnd, ctypes.byref(pt)):
+                        return ImageGrab.grab(bbox=(pt.x, pt.y, pt.x + w, pt.y + h)).convert("RGB")
+        except Exception:
+            pass
+    return ImageGrab.grab().convert("RGB")
 
 
 def get_foreground_title() -> str:
@@ -618,7 +638,7 @@ def main():
 
     fg = "" if args.image else get_foreground_title()
     is_game = True if args.image else (fg.strip() in ("崩坏：星穹铁道", "Honkai: Star Rail"))
-    im = Image.open(args.image).convert("RGB") if args.image else ImageGrab.grab().convert("RGB")
+    im = Image.open(args.image).convert("RGB") if args.image else grab_game_or_screen(is_game)
 
     heading_deg, heading_iou = detect_minimap_heading(im)
     has_f, f_ratio = detect_f_prompt(im)
