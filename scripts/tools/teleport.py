@@ -461,7 +461,7 @@ class TeleportRunner:
                 self.log(f"Panning 星轨航图 sweep #{idx}")
                 self.drag(*sweep, dur_ms=420, post_ms=500)
             im = self.grab_pil()
-            items = self.ocr_region(im, self.box(100, 150, 2460, 1340), scale=0.75)
+            items = self.ocr_region(im, self.box(0, 150, 2460, 1340), scale=0.75)
             hit, sc = self.find_best_ocr(items, kws, threshold=0.70)
             if hit is not None:
                 self.log(f"Clicking planet '{hit['text']}' (score={sc}) at ({hit['cx']}, {hit['cy']})")
@@ -501,7 +501,13 @@ class TeleportRunner:
                 self.click(hit["cx"], hit["cy"], post_ms=800)
                 hdr_after = self.read_map_header(self.grab_pil())
                 self.log(f"Header after submap click: {hdr_after['tl_texts']}")
-                return True
+                if any(text_match_score(t, submap) >= 0.72 for t in hdr_after["tl_texts"]):
+                    return True
+                # One retry click in case the first click dismissed an overlay or missed focus
+                self.click(hit["cx"], hit["cy"], post_ms=900)
+                hdr_retry = self.read_map_header(self.grab_pil())
+                self.log(f"Header after submap retry click: {hdr_retry['tl_texts']}")
+                return any(text_match_score(t, submap) >= 0.72 for t in hdr_retry["tl_texts"])
             return False
 
         if _try_click_visible():
