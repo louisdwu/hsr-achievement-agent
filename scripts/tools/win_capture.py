@@ -92,15 +92,39 @@ def is_admin() -> bool:
         return False
 
 
+def get_hsr_client_rect() -> tuple[int, int, int, int] | None:
+    """Return (left, top, width, height) of the foreground HSR client area, if available."""
+    if not is_hsr_foreground():
+        return None
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return None
+    rect = wintypes.RECT()
+    if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
+        return None
+    cw, ch = rect.right - rect.left, rect.bottom - rect.top
+    pt = wintypes.POINT(0, 0)
+    if cw <= 0 or ch <= 0 or not user32.ClientToScreen(hwnd, ctypes.byref(pt)):
+        return None
+    return int(pt.x), int(pt.y), int(cw), int(ch)
+
+
 class FastScreenGrabber:
     """Reusable GDI BitBlt grabber for 30-60 FPS ROI or fullscreen capture."""
 
     def __init__(self, region: tuple[int, int, int, int] | None = None):
         sw, sh = get_screen_size()
+        client = get_hsr_client_rect()
         if region is None:
-            x, y, w, h = 0, 0, sw, sh
+            if client is not None:
+                x, y, w, h = client
+            else:
+                x, y, w, h = 0, 0, sw, sh
         else:
             x, y, w, h = region
+            if client is not None:
+                x += client[0]
+                y += client[1]
         self.x, self.y, self.w, self.h = int(x), int(y), int(w), int(h)
 
         self.hdc_screen = user32.GetDC(0)

@@ -15,6 +15,8 @@
 | `F1` 活动左侧栏滚轮 `scroll:` 无法下滑 | 多项列表侧栏对鼠标滚轮不敏感 | 改用纵向拖拽 `drag:220,1050,220,350,400` 滑动左侧活动栏 |
 | 子 Shell 中 `os.startfile(game_exe)` 拉起客户端后进程随命令退出消失 | Job Object / 缺少游戏工作目录导致客户端初始化后退出 | 用 `Start-Process -WorkingDirectory <游戏目录>` 或 WMI `Win32_Process Create` 脱离作业对象拉起；遇 Windows UAC 安全桌面（`consent.exe`）必须停手通知用户手动确认，严禁绕过 |
 | 2D `<<<` 贴墙无限蹬跳用 `key:d+space,280 sleep:200` 反复断触坠落 | 逐 token 命令在 `sleep` 间隙释放方向键，墙面弹离后无法重新吸附回满 3 跳 | 使用 `nav_ctrl.py` 原生 `hold_pulse:d,space,10,480,100`（全程按死方向键不松手 + 周期脉冲跳跃，带前台锁与 `finally` 释放）；若仅靠 3 段跳爬高，跳跃间隔需对齐每跳顶点（约 `300–450ms`），不可过密覆盖上升初速 |
+| SSH 远程计划任务 `powershell.exe -WindowStyle Hidden` 触发 `ERR:NOT_FOREGROUND` | Windows 启动隐藏 PowerShell 仍会短暂创建控制台并抢走前台焦点 | `remote_bridge.ps1` 改用 `wscript.exe //B //NoLogo` 调用 `.vbs` 无窗启动，跨调用稳定保持游戏前台 |
+| 高分屏桌面（如 4K）居中运行 `2560×1440` 窗口化时，抓屏落到桌面图标且点击偏移 | `FastScreenGrabber` 直接 `GetDC(0)` 抓全桌面，`SetCursorPos` 未加客户区偏移 | `win_capture.py` 复用 `GetClientRect`+`ClientToScreen` 裁剪客户区，`nav_ctrl.py` 内置 `client_to_screen()` 映射点击/拖拽/滚轮坐标（无边框/全屏时原点 `(0,0)` 零回归） |
 
 ---
 

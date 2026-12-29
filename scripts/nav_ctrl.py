@@ -276,8 +276,21 @@ def hold_pulse_key(
     }
 
 
+def client_to_screen(x: int, y: int) -> tuple[int, int]:
+    """Map 2560x1440 game-client coordinates to physical screen coordinates."""
+    hwnd = user32.GetForegroundWindow()
+    if hwnd and is_hsr_foreground():
+        rect = wintypes.RECT()
+        if user32.GetClientRect(hwnd, ctypes.byref(rect)):
+            cw, ch = rect.right - rect.left, rect.bottom - rect.top
+            pt = wintypes.POINT(0, 0)
+            if cw > 0 and ch > 0 and user32.ClientToScreen(hwnd, ctypes.byref(pt)):
+                return pt.x + int(round(x * cw / 2560.0)), pt.y + int(round(y * ch / 1440.0))
+    return int(x), int(y)
+
+
 def click_at(x: int, y: int, btn: str = "left", hold_ms: int = 60):
-    ix, iy = int(x), int(y)
+    ix, iy = client_to_screen(x, y)
     # Use SetCursorPos + 1px relative wiggle + SetCursorPos:
     # avoids Windows DPI/multi-monitor MOUSEEVENTF_ABSOLUTE distortion on x>1900
     # while still firing Unity UI pointer-enter/hover events reliably.
@@ -297,7 +310,8 @@ def click_at(x: int, y: int, btn: str = "left", hold_ms: int = 60):
 
 
 def move_to(x: int, y: int):
-    user32.SetCursorPos(int(x), int(y))
+    ix, iy = client_to_screen(x, y)
+    user32.SetCursorPos(ix, iy)
 
 
 def turn_pixels(dx: int, dy: int = 0, steps: int | None = None, turn_step_px: float = 45.0):
@@ -317,7 +331,8 @@ def turn_pixels(dx: int, dy: int = 0, steps: int | None = None, turn_step_px: fl
 
 
 def drag_mouse(x1: int, y1: int, x2: int, y2: int, dur_ms: int = 500):
-    ix1, iy1, ix2, iy2 = int(x1), int(y1), int(x2), int(y2)
+    ix1, iy1 = client_to_screen(x1, y1)
+    ix2, iy2 = client_to_screen(x2, y2)
     user32.SetCursorPos(ix1, iy1)
     time.sleep(0.08)
     user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
@@ -1036,10 +1051,11 @@ def main():
                 x, y = int(a[0]), int(a[1])
                 btn = a[2].strip().lower() if len(a) > 2 and a[2].strip() else "left"
                 ms = int(a[3]) if len(a) > 3 and a[3].strip() else 80
+                sx, sy = client_to_screen(x, y)
                 sw, sh = get_screen_size()
-                abs_x = int(round(x * 65535.0 / max(1, sw - 1)))
-                abs_y = int(round(y * 65535.0 / max(1, sh - 1)))
-                user32.SetCursorPos(x, y)
+                abs_x = int(round(sx * 65535.0 / max(1, sw - 1)))
+                abs_y = int(round(sy * 65535.0 / max(1, sh - 1)))
+                user32.SetCursorPos(sx, sy)
                 user32.mouse_event(MOUSEEVENTF_MOVE | 0x8000, abs_x, abs_y, 0, 0)
                 time.sleep(0.10)
                 down = MOUSEEVENTF_RIGHTDOWN if btn == "right" else MOUSEEVENTF_LEFTDOWN
@@ -1215,7 +1231,7 @@ def main():
                 a = arg.split(",")
                 delta = int(a[0])
                 if len(a) >= 3 and a[1].strip() and a[2].strip():
-                    sx, sy = int(a[1]), int(a[2])
+                    sx, sy = client_to_screen(int(a[1]), int(a[2]))
                     sw, sh = get_screen_size()
                     abs_x = int(round(sx * 65535.0 / max(1, sw - 1)))
                     abs_y = int(round(sy * 65535.0 / max(1, sh - 1)))

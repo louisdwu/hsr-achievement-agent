@@ -51,7 +51,10 @@ if ($Trigger) {
         if (Test-Path $f) { Remove-Item -Force $f }
     }
     $start = (Get-Date).AddMinutes(2).ToString('HH:mm')
-    $action = 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ' + $ScriptPath
+    $VbsPath = Join-Path $Dir 'launch.vbs'
+    $vbs = 'CreateObject("WScript.Shell").Run "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""' + $ScriptPath + '""", 0, False'
+    [System.IO.File]::WriteAllText($VbsPath, $vbs, [System.Text.Encoding]::ASCII)
+    $action = 'wscript.exe //B //NoLogo ' + $VbsPath
     $ErrorActionPreference = 'Continue'
     & schtasks /delete /tn $TaskName /f 2>$null | Out-Null
     $ErrorActionPreference = 'Stop'
