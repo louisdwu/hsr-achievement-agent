@@ -289,6 +289,19 @@ def client_to_screen(x: int, y: int) -> tuple[int, int]:
     return int(x), int(y)
 
 
+def screen_to_client(x: int, y: int) -> tuple[int, int]:
+    """Inverse of client_to_screen: map native screen pixels to 2560x1440 client coords."""
+    hwnd = user32.GetForegroundWindow()
+    if hwnd and is_hsr_foreground():
+        rect = wintypes.RECT()
+        if user32.GetClientRect(hwnd, ctypes.byref(rect)):
+            cw, ch = rect.right - rect.left, rect.bottom - rect.top
+            pt = wintypes.POINT(0, 0)
+            if cw > 0 and ch > 0 and user32.ClientToScreen(hwnd, ctypes.byref(pt)):
+                return int(round((x - pt.x) * 2560.0 / cw)), int(round((y - pt.y) * 1440.0 / ch))
+    return int(x), int(y)
+
+
 def click_at(x: int, y: int, btn: str = "left", hold_ms: int = 60):
     ix, iy = client_to_screen(x, y)
     # Use SetCursorPos + 1px relative wiggle + SetCursorPos:
@@ -579,13 +592,15 @@ def click_text_on_screen(spec: str) -> dict:
 
     txt, cx, cy, conf, _ = chosen
     ensure_can_control()
-    click_at(cx, cy, cfg["btn"], cfg["hold_ms"])
+    # grab_box covers native screen pixels; convert back to logical client coords before click_at
+    lx, ly = screen_to_client(cx, cy)
+    click_at(lx, ly, cfg["btn"], cfg["hold_ms"])
     return {
         "found": True,
         "query": spec,
         "matched": txt,
-        "x": cx,
-        "y": cy,
+        "x": lx,
+        "y": ly,
         "conf": conf,
         "candidates": len(hits),
     }

@@ -250,19 +250,23 @@ class TeleportRunner:
 
     def click(self, x: int, y: int, post_ms: int = 400):
         self.ensure_safe()
-        nav_ctrl.click_at(int(x), int(y), btn="left", hold_ms=65)
+        lx, ly = nav_ctrl.screen_to_client(int(x), int(y))
+        nav_ctrl.click_at(lx, ly, btn="left", hold_ms=65)
         if post_ms > 0:
             time.sleep(post_ms / 1000.0)
 
     def drag(self, x1: int, y1: int, x2: int, y2: int, dur_ms: int = 320, post_ms: int = 300):
         self.ensure_safe()
-        nav_ctrl.drag_mouse(int(x1), int(y1), int(x2), int(y2), dur_ms=dur_ms)
+        a = nav_ctrl.screen_to_client(int(x1), int(y1))
+        b = nav_ctrl.screen_to_client(int(x2), int(y2))
+        nav_ctrl.drag_mouse(a[0], a[1], b[0], b[1], dur_ms=dur_ms)
         if post_ms > 0:
             time.sleep(post_ms / 1000.0)
 
     def scroll_at(self, x: int, y: int, delta: int, repeats: int = 1, gap_ms: int = 70, post_ms: int = 280):
         self.ensure_safe()
-        nav_ctrl.move_to(int(x), int(y))
+        lx, ly = nav_ctrl.screen_to_client(int(x), int(y))
+        nav_ctrl.move_to(lx, ly)
         time.sleep(0.05)
         for _ in range(max(1, repeats)):
             self.ensure_safe()
@@ -479,13 +483,30 @@ class TeleportRunner:
 
     # --- Submap Switching (Right-Side List OCR + Scroll) ---
 
+    def detect_selected_submap(self, im: Image.Image) -> str:
+        """Read currently selected submap from the dark-highlighted row in the right list."""
+        list_roi = self.box(1880, 260, 2530, 1340)
+        x1, y1, x2, y2 = list_roi
+        arr = np.array(im.crop(list_roi).convert("RGB"))
+        items = self.ocr_region(im, list_roi, scale=1.0, min_conf=0.35)
+        probe_x = max(0, min(arr.shape[1] - 1, x2 - x1 - self.px(40)))
+        best = ("", 999.0)
+        for it in items:
+            ry = int(round(it["cy"] - y1))
+            if ry < 4 or ry >= arr.shape[0] - 4:
+                continue
+            band = arr[max(0, ry - 6) : min(arr.shape[0], ry + 7), max(0, probe_x - 3) : probe_x + 4]
+            lum = float(band.mean()) if band.size else 255.0
+            if lum < 100.0 and lum < best[1]:
+                best = (it["text"], lum)
+        return best[0]
+
     def switch_submap(self, submap: str) -> bool:
         im = self.grab_pil()
-        hdr = self.read_map_header(im)
-        for t in hdr["tl_texts"]:
-            if text_match_score(t, submap) >= 0.78:
-                self.log(f"Already on target submap '{submap}' (header={t!r})")
-                return True
+        cur = self.detect_selected_submap(im)
+        if text_match_score(cur, submap) >= 0.78:
+            self.log(f"Already on target submap '{submap}' (selected={cur!r})")
+            return True
 
         # Ensure right-side list is not covered by a detail card
         self._dismiss_map_popups(im)
@@ -499,15 +520,15 @@ class TeleportRunner:
             if hit is not None:
                 self.log(f"Clicking submap '{hit['text']}' (score={sc}) at ({hit['cx']}, {hit['cy']})")
                 self.click(hit["cx"], hit["cy"], post_ms=800)
-                hdr_after = self.read_map_header(self.grab_pil())
-                self.log(f"Header after submap click: {hdr_after['tl_texts']}")
-                if any(text_match_score(t, submap) >= 0.72 for t in hdr_after["tl_texts"]):
+                sel = self.detect_selected_submap(self.grab_pil())
+                self.log(f"Selected submap after click: {sel!r}")
+                if text_match_score(sel, submap) >= 0.72:
                     return True
                 # One retry click in case the first click dismissed an overlay or missed focus
                 self.click(hit["cx"], hit["cy"], post_ms=900)
-                hdr_retry = self.read_map_header(self.grab_pil())
-                self.log(f"Header after submap retry click: {hdr_retry['tl_texts']}")
-                return any(text_match_score(t, submap) >= 0.72 for t in hdr_retry["tl_texts"])
+                sel_retry = self.detect_selected_submap(self.grab_pil())
+                self.log(f"Selected submap after retry click: {sel_retry!r}")
+                return text_match_score(sel_retry, submap) >= 0.72
             return False
 
         if _try_click_visible():
@@ -535,7 +556,10 @@ class TeleportRunner:
             if hit is not None:
                 self.log(f"Found submap '{hit['text']}' on scroll #{step + 1} (score={sc})")
                 self.click(hit["cx"], hit["cy"], post_ms=800)
-                return True
+                sel = self.detect_selected_submap(self.grab_pil())
+                self.log(f"Selected submap after scroll-click: {sel!r}")
+                if text_match_score(sel, submap) >= 0.72:
+                    return True
             sig = "|".join(x["text"] for x in items[:6])
             if sig and sig == prev_sig:
                 stagnant += 1
