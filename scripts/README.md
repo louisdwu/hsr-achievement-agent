@@ -144,6 +144,20 @@
 
 ---
 
-## 四、规划演进方向
+## 四、Linux → Windows 按需遥控中继
+
+SSH 到 `Admin@192.168.1.2` 落在 Session 0（抓屏全黑、无前台窗口），实机脚本必须在 Session 1 交互桌面执行。`remote_run.py` + `remote_bridge.ps1` 提供**零常驻进程**的按需桥接：每次调用由任务计划创建一次性 `/it /rl HIGHEST` 交互任务，在 Session 1 执行完后自动删除任务。
+
+```bash
+# 从 Linux 开发机遥控（默认 Admin@192.168.1.2；可用 --host / --timeout 覆盖）
+python3 scripts/remote_run.py '.\\.venv\\Scripts\\python.exe scripts\\nav_ctrl.py preflight'
+python3 scripts/remote_run.py --json '.\\.venv\\Scripts\\python.exe scripts\\observe.py --json'
+```
+
+请求/响应/日志交换目录为 Windows 仓库下的 `.remote/`（已 gitignore），Windows 侧仓库路径需与 `remote_bridge.ps1` 的 `$Root` 一致。
+
+---
+
+## 五、规划演进方向
 1. **`cloud-game.mjs`**：独立无头 Chrome + CDP 操控云·星穹铁道，不占用本地前台键鼠与屏幕。
 2. **多分辨率自适应**：将 `f_template.json`、`nav_ctrl.py` 固定 UI 坐标与 `scripts/tools/`、`scripts/tasks/` 中的 1440p 绝对坐标全面迁移为归一化比例坐标。

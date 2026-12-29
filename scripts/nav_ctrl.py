@@ -157,7 +157,7 @@ def load_calibration() -> tuple[float, float]:
     turn_step_px = 45.0
     if os.path.exists(CAL_PATH):
         try:
-            with open(CAL_PATH, "r", encoding="utf-8") as f:
+            with open(CAL_PATH, "r", encoding="utf-8-sig") as f:
                 cal = json.load(f)
             if cal.get("px_per_deg"):
                 px_per_deg = float(cal["px_per_deg"])

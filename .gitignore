@@ -1,5 +1,6 @@
 # Runtime cache, screenshots, Bilibili storyboards, temp recordings
 cache/
+.remote/
 scratch_*.txt
 *.log
 
