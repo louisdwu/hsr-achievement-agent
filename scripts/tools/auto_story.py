@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Fully local zero-LLM auto-story runner for Android (`android_scrcpy`).
 
+⚠️ 仅限本地使用，不允许提交上游 PR（local-only; DO NOT include in upstream PRs）。
+
 Loops autonomously through:
   1. OPEN_WORLD_NAV  : Tracks the yellow quest diamond on the minimap (0..360 deg),
                        steers camera with UHID right stick, sprints with left stick + RB,
