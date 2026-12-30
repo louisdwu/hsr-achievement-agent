@@ -50,8 +50,117 @@ except Exception:
     pass
 
 DEBUG_OUT = ROOT_DIR / "cache" / "android" / "auto_story_stop.jpg"
-# Left-side quest tracker clickable region in 1280x720 Android gamepad mode
+SKIP_LIST_PATH = ROOT_DIR / "cache" / "android" / "auto_story_skipped.json"
+# Left-side quest tracker & quest-list clipboard icon in 1280x720 Android gamepad mode
 QUEST_TRACKER_TAP = (120, 232)
+QUEST_LIST_ICON_TAP = (28, 158)
+QUEST_CLOSE_BTN_TAP = (1235, 42)
+QUEST_HEADERS_IGNORE = (
+    "开拓任务", "开拓续闻", "冒险任务", "同行任务", "日常任务", "任务列表",
+    "全部任务", "已追踪", "追踪中", "已完成", "推荐", "任务",
+)
+
+
+def pick_next_quest_candidate(
+    hits: list[dict[str, Any]],
+    skipped: set[str],
+    current_title: str = "",
+) -> dict[str, Any] | None:
+    """Filter OCR hits from the left quest list and return the next non-skipped quest item."""
+    norm_skipped = {ui_coords.norm_text(s) for s in skipped if s}
+    norm_cur = ui_coords.norm_text(current_title)
+    for h in sorted(hits, key=lambda item: item["y"]):
+        txt = str(h.get("text", "")).strip()
+        nt = ui_coords.norm_text(txt)
+        if len(nt) < 2:
+            continue
+        if any(txt == hdr or nt == ui_coords.norm_text(hdr) for hdr in QUEST_HEADERS_IGNORE):
+            continue
+        if ui_coords.is_blocked_text(txt)[0]:
+            continue
+        if norm_cur and (nt == norm_cur or ui_coords.text_match_score(txt, current_title) >= 0.78):
+            continue
+        if any(nt == sk or (len(sk) >= 3 and (sk in nt or nt in sk)) for sk in norm_skipped):
+            continue
+        return h
+    return None
+
+
+def _load_skip_list() -> set[str]:
+    if not SKIP_LIST_PATH.exists():
+        return set()
+    try:
+        data = json.loads(SKIP_LIST_PATH.read_text(encoding="utf-8"))
+        return set(str(x) for x in data if str(x).strip()) if isinstance(data, list) else set()
+    except Exception:
+        return set()
+
+
+def _save_skip_list(skipped: set[str]) -> None:
+    try:
+        SKIP_LIST_PATH.parent.mkdir(parents=True, exist_ok=True)
+        SKIP_LIST_PATH.write_text(json.dumps(sorted(skipped), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _read_current_quest_title(im) -> str:
+    w, h = im.size
+    hits = _find_ocr_hits(im, (int(w * 0.03), int(h * 0.24), int(w * 0.25), int(h * 0.36)))
+    if not hits:
+        return ""
+    hits.sort(key=lambda x: x["y"])
+    return hits[0]["text"]
+
+
+def _switch_to_next_quest(and_b, skipped: set[str], current_title: str) -> dict[str, Any]:
+    """Open the quest list panel, pick the next unseen quest, and track/teleport to it."""
+    if current_title:
+        skipped.add(current_title)
+        _save_skip_list(skipped)
+
+    and_b.pad_reset()
+    and_b.tap(*QUEST_LIST_ICON_TAP)
+    time.sleep(1.1)
+    im = and_b.capture_pil_image()
+    w, h = im.size
+
+    list_hits = _find_ocr_hits(im, (int(w * 0.05), int(h * 0.16), int(w * 0.35), int(h * 0.88)))
+    cand = pick_next_quest_candidate(list_hits, skipped, current_title=current_title)
+    if cand is None:
+        # Close quest panel cleanly before stopping
+        and_b.tap(*QUEST_CLOSE_BTN_TAP)
+        return {"ok": False, "reason": "ALL_QUESTS_EXHAUSTED", "candidates_seen": len(list_hits)}
+
+    and_b.tap(cand["x"], cand["y"])
+    time.sleep(0.6)
+    im2 = and_b.capture_pil_image()
+
+    # Check bottom-right action buttons (`追踪` / `传送` / `前往`)
+    btn_hits = _find_ocr_hits(im2, (int(w * 0.62), int(h * 0.78), int(w * 0.98), int(h * 0.97)))
+    action = "SELECTED_ONLY"
+    for bh in btn_hits:
+        t = bh["text"]
+        if any(k in t for k in ("传送", "前往")) and not ui_coords.is_blocked_text(t, [t])[0]:
+            and_b.tap(bh["x"], bh["y"])
+            action = f"TELEPORT:{t}"
+            time.sleep(5.5)
+            return {"ok": True, "quest": cand["text"], "action": action}
+    for bh in btn_hits:
+        t = bh["text"]
+        if "追踪" in t and "取消" not in t and not ui_coords.is_blocked_text(t, [t])[0]:
+            and_b.tap(bh["x"], bh["y"])
+            action = f"TRACK:{t}"
+            time.sleep(0.8)
+            break
+
+    # Check if panel is still open; close it to return to open world
+    im3 = and_b.capture_pil_image()
+    _, iou3 = obs_mod.detect_minimap_heading(im3)
+    if iou3 < 0.45:
+        and_b.tap(*QUEST_CLOSE_BTN_TAP)
+        time.sleep(0.7)
+    return {"ok": True, "quest": cand["text"], "action": action}
 
 
 def angle_diff_deg(current: float, target: float) -> float:
@@ -252,6 +361,8 @@ def run_auto_story(
     allow_skip: bool = True,
     allow_combat_auto: bool = True,
     max_stall_rounds: int = 8,
+    auto_next_quest: bool = True,
+    max_quest_switches: int = 10,
 ) -> int:
     if config_loader.get_backend() != "android_scrcpy":
         print(json.dumps({"ok": False, "error": "auto_story.py currently targets HSR_BACKEND=android_scrcpy"}, ensure_ascii=False))
@@ -267,17 +378,27 @@ def run_auto_story(
     cal = and_b.load_android_calibration()
     l_mag = int(cal.get("left_stick_magnitude", 32000))
     rb_mask = 1 << and_b.BUTTON_BITS["rb"]
+    skipped_quests = _load_skip_list()
 
     t0 = time.time()
     deadline = t0 + max(0.5, max_minutes) * 60.0
     step_num = 0
     stuck_streak = 0
     no_marker_streak = 0
+    quests_switched = 0
     last_state = None
     last_im = None
     stop_reason = "MAX_TIME"
 
-    print(json.dumps({"phase": "start", "max_minutes": max_minutes, "allow_skip": allow_skip, "allow_combat_auto": allow_combat_auto}), flush=True)
+    print(json.dumps({
+        "phase": "start",
+        "max_minutes": max_minutes,
+        "allow_skip": allow_skip,
+        "allow_combat_auto": allow_combat_auto,
+        "auto_next_quest": auto_next_quest,
+        "max_quest_switches": max_quest_switches,
+        "skipped_loaded": len(skipped_quests),
+    }), flush=True)
 
     try:
         while time.time() < deadline:
@@ -327,7 +448,18 @@ def run_auto_story(
                     print(json.dumps({"step": step_num, "state": state, "action": "NO_MARKER_TAP_TRACKER", "streak": no_marker_streak}), flush=True)
                     time.sleep(1.2)
                     continue
-                if no_marker_streak >= 6:
+                if no_marker_streak >= 4:
+                    if auto_next_quest and quests_switched < max_quest_switches:
+                        cur_title = _read_current_quest_title(im)
+                        sw = _switch_to_next_quest(and_b, skipped_quests, cur_title)
+                        print(json.dumps({"step": step_num, "state": state, "action": "SWITCH_QUEST", "prev": cur_title, **sw}, ensure_ascii=False), flush=True)
+                        if not sw.get("ok"):
+                            stop_reason = sw.get("reason", "ALL_QUESTS_EXHAUSTED")
+                            break
+                        quests_switched += 1
+                        no_marker_streak = 0
+                        stuck_streak = 0
+                        continue
                     stop_reason = "NO_QUEST_MARKER"
                     break
                 # Brief forward probe or wait for quest icon refresh
@@ -364,6 +496,18 @@ def run_auto_story(
                 and_b.pad_stick(side, -l_mag // 2, 0, 0, 750)
                 print(json.dumps({"step": step_num, "state": state, "action": "UNSTICK", "streak": stuck_streak, "moved_px": moved_px}), flush=True)
                 if stuck_streak >= max_stall_rounds:
+                    if auto_next_quest and quests_switched < max_quest_switches:
+                        cur_title = _read_current_quest_title(im_after)
+                        sw = _switch_to_next_quest(and_b, skipped_quests, cur_title)
+                        print(json.dumps({"step": step_num, "state": state, "action": "SWITCH_QUEST_ON_STUCK", "prev": cur_title, **sw}, ensure_ascii=False), flush=True)
+                        if not sw.get("ok"):
+                            stop_reason = sw.get("reason", "ALL_QUESTS_EXHAUSTED")
+                            last_im = im_after
+                            break
+                        quests_switched += 1
+                        no_marker_streak = 0
+                        stuck_streak = 0
+                        continue
                     stop_reason = "STUCK_MAX_ROUNDS"
                     last_im = im_after
                     break
@@ -405,7 +549,9 @@ def main() -> int:
     parser.add_argument("--max-minutes", type=float, default=15.0, help="Max autonomous runtime in minutes")
     parser.add_argument("--no-skip", action="store_true", help="Do not tap top-right Skip button")
     parser.add_argument("--no-combat-auto", action="store_true", help="Do not auto-enable combat auto-battle/2x")
-    parser.add_argument("--max-stall-rounds", type=int, default=8, help="Stop after N consecutive stuck recoveries")
+    parser.add_argument("--max-stall-rounds", type=int, default=8, help="Stop or switch quest after N consecutive stuck recoveries")
+    parser.add_argument("--no-next-quest", action="store_true", help="Do not auto-switch to the next quest when current finishes or stalls")
+    parser.add_argument("--max-quest-switches", type=int, default=10, help="Max automatic quest switches per run")
     args = parser.parse_args()
 
     if args.image:
@@ -418,6 +564,8 @@ def main() -> int:
         allow_skip=(not args.no_skip),
         allow_combat_auto=(not args.no_combat_auto),
         max_stall_rounds=args.max_stall_rounds,
+        auto_next_quest=(not args.no_next_quest),
+        max_quest_switches=args.max_quest_switches,
     )
 
 

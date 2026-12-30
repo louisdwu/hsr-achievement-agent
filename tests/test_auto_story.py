@@ -59,6 +59,32 @@ class TestAutoStoryMath(unittest.TestCase):
         self.assertFalse(res["found"])
         self.assertIsNone(res["deg"])
 
+    def test_pick_next_quest_candidate_filters_headers_and_skipped(self):
+        hits = [
+            {"text": "开拓任务", "y": 140, "x": 160},
+            {"text": "月与魔术师，王与马戏团", "y": 210, "x": 160},
+            {"text": "冒险任务", "y": 280, "x": 160},
+            {"text": "钟表把戏：芙尔拉", "y": 350, "x": 160},
+            {"text": "钟表把戏：拉洛丝", "y": 420, "x": 160},
+            {"text": "一键领取", "y": 490, "x": 160},
+        ]
+        # Skip current and already-skipped quest; pick next valid quest
+        cand = auto_story.pick_next_quest_candidate(
+            hits,
+            skipped={"钟表把戏：芙尔拉"},
+            current_title="月与魔术师，王与马戏团",
+        )
+        self.assertIsNotNone(cand)
+        self.assertEqual(cand["text"], "钟表把戏：拉洛丝")
+
+        # When all valid quests are skipped, return None
+        cand_none = auto_story.pick_next_quest_candidate(
+            hits,
+            skipped={"钟表把戏：芙尔拉", "钟表把戏：拉洛丝"},
+            current_title="月与魔术师，王与马戏团",
+        )
+        self.assertIsNone(cand_none)
+
 
 if __name__ == "__main__":
     unittest.main()
