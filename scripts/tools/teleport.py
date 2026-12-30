@@ -607,7 +607,8 @@ class TeleportRunner:
         hit, sc = self.find_best_ocr(floors, floor_name, threshold=0.65)
         if hit is not None:
             self.log(f"Switching floor to '{hit['text']}' (score={sc}) at ({hit['cx']}, {hit['cy']})")
-            self.click(hit["cx"], hit["cy"], post_ms=550)
+            # HSR floor buttons ignore plain SetCursorPos clicks in windowed mode; a 0-px drag works.
+            self.drag(hit["cx"], hit["cy"], hit["cx"], hit["cy"], dur_ms=80, post_ms=650)
             return True
         return False
 
