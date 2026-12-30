@@ -32,7 +32,7 @@ class TestAutoStoryMath(unittest.TestCase):
 
         im = Image.new("RGB", (1280, 720), (40, 44, 52))
         d = ImageDraw.Draw(im)
-        # Draw a bright golden-yellow quest diamond due EAST of Android minimap center (92, 101)
+        # Draw a bright golden-yellow quest diamond due EAST of Android minimap center (94, 102)
         d.polygon([(140, 94), (147, 101), (140, 108), (133, 101)], fill=(250, 215, 70))
 
         import os
@@ -84,6 +84,173 @@ class TestAutoStoryMath(unittest.TestCase):
             current_title="月与魔术师，王与马戏团",
         )
         self.assertIsNone(cand_none)
+
+
+class TestAutoStoryAndroidFixes(unittest.TestCase):
+    def test_android_minimap_box_calibrated(self):
+        import json
+
+        cfg = json.loads((ROOT / "config" / "ui_layout_android_gamepad.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["rois"]["minimap_box"], [14, 22, 174, 182])
+
+    def test_turn_step_damping_and_clamps(self):
+        from unittest import mock
+
+        fake_b = mock.MagicMock()
+        cal = {"deg_per_sec_cw": 152.0, "deg_per_sec_ccw": 152.0, "right_stick_magnitude": 32000}
+        with mock.patch.object(auto_story.time, "sleep") as m_sleep:
+            ms_big = auto_story._turn_step(fake_b, 90.0, cal)
+            ms_small = auto_story._turn_step(fake_b, -30.0, cal)
+            ms_huge = auto_story._turn_step(fake_b, 180.0, cal)
+        # eff_rate = max(152 * 1.9, 290) = 290.0
+        # 90 * 0.68 = 61.2 -> 61.2 / 290 * 1000 = 211 ms
+        self.assertEqual(ms_big, 211)
+        # 30 * 0.58 = 17.4 -> 17.4 / 290 * 1000 = 60 ms
+        self.assertEqual(ms_small, 60)
+        # 180 * 0.68 = 122.4 -> 122.4 / 290 * 1000 = 422 -> clamped to 420 ms
+        self.assertEqual(ms_huge, 420)
+        self.assertEqual(fake_b.pad_stick.call_args_list[0].args, (0, 0, 32000, 0, 211))
+        self.assertEqual(fake_b.pad_stick.call_args_list[1].args, (0, 0, -32000, 0, 60))
+        self.assertEqual(m_sleep.call_args_list[0].args, (0.22,))
+
+    def _make_fake_im(self, size=(1280, 720)):
+        from unittest import mock
+
+        im = mock.MagicMock()
+        im.size = size
+        return im
+
+    def test_handle_ui_escape_team_setup(self):
+        from unittest import mock
+
+        im = self._make_fake_im()
+        fake_b = mock.MagicMock()
+        with (
+            mock.patch.object(auto_story, "_find_ocr_hits", return_value=[{"text": "快速编队", "x": 900, "y": 660}]),
+            mock.patch.object(auto_story.time, "sleep"),
+        ):
+            act = auto_story._handle_ui_or_dialogue(im, fake_b, allow_skip=True)
+        self.assertEqual(act, "ESCAPE_TEAM_SETUP")
+        fake_b.pad_btn.assert_called_once_with("b", 200)
+
+    def test_handle_ui_skip_popup_confirmed(self):
+        from unittest import mock
+
+        im = self._make_fake_im()
+        fake_b = mock.MagicMock()
+        ocr_side_effect = [
+            [],  # bottom team setup check
+            [{"text": "是否跳过当前段落对话", "x": 640, "y": 300}, {"text": "确认", "x": 760, "y": 460}],
+        ]
+        with (
+            mock.patch.object(auto_story, "_find_ocr_hits", side_effect=ocr_side_effect),
+            mock.patch.object(auto_story.time, "sleep"),
+        ):
+            act = auto_story._handle_ui_or_dialogue(im, fake_b, allow_skip=True)
+        self.assertEqual(act, "SKIP_POPUP_CONFIRMED")
+        fake_b.tap.assert_called_once_with(760, 460)
+
+    def test_handle_ui_icon_skip_confirmed_and_fallback(self):
+        from unittest import mock
+
+        im = self._make_fake_im()
+        fake_b = mock.MagicMock()
+        fake_b.capture_pil_image.return_value = im
+
+        # Case 1: bottom-right shows 继续, tapping (972, 48) opens popup -> confirm
+        ocr_confirm = [
+            [],  # bottom team setup
+            [],  # open popup
+            [],  # top-right text 跳过
+            [{"text": "继续", "x": 1190, "y": 690}],  # bottom-right guard
+            [{"text": "是否跳过当前段落对话", "x": 640, "y": 300}, {"text": "确定", "x": 760, "y": 460}],
+        ]
+        with (
+            mock.patch.object(auto_story, "_find_ocr_hits", side_effect=ocr_confirm),
+            mock.patch.object(auto_story.time, "sleep"),
+        ):
+            act = auto_story._handle_ui_or_dialogue(im, fake_b, allow_skip=True)
+        self.assertEqual(act, "ICON_SKIP_CONFIRMED")
+        self.assertEqual(fake_b.tap.call_args_list[0].args, (972, 48))
+        self.assertEqual(fake_b.tap.call_args_list[1].args, (760, 460))
+
+        # Case 2: bottom-right shows 继续, tapping (972, 48) shows no popup -> fallback press A
+        fake_b.reset_mock()
+        ocr_fallback = [[], [], [], [{"text": "继续", "x": 1190, "y": 690}], []]
+        with (
+            mock.patch.object(auto_story, "_find_ocr_hits", side_effect=ocr_fallback),
+            mock.patch.object(auto_story.time, "sleep"),
+        ):
+            act2 = auto_story._handle_ui_or_dialogue(im, fake_b, allow_skip=True)
+        self.assertEqual(act2, "ICON_SKIP_FALLBACK_A")
+        fake_b.tap.assert_called_once_with(972, 48)
+        fake_b.pad_btn.assert_called_once_with("a", 250)
+
+    def test_run_auto_story_combat_debounce_and_steer_cap(self):
+        import io
+        import json
+        import os
+        import types
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        fake_and = types.SimpleNamespace(
+            BUTTON_BITS={"rb": 5},
+            is_daemon_alive=lambda: (True, {"ok": True}),
+            load_android_calibration=lambda: {"left_stick_magnitude": 32000, "right_stick_magnitude": 32000, "deg_per_sec_cw": 152.0},
+            capture_pil_image=lambda: self._make_fake_im(),
+            pad_reset=mock.MagicMock(),
+            pad_set=mock.MagicMock(),
+            pad_stick=mock.MagicMock(),
+            pad_btn=mock.MagicMock(),
+            tap=mock.MagicMock(),
+        )
+        fake_backends = types.ModuleType("backends")
+        fake_backends.android_scrcpy = fake_and
+
+        frames = [
+            {"state": "COMBAT", "heading_iou": 0.1, "combat": {"in_combat": True, "auto_battle": True, "speed_2x": True}},
+            {"state": "COMBAT", "heading_iou": 0.1, "combat": {"in_combat": True, "auto_battle": True, "speed_2x": True}},
+            # 5 open-world frames with low camera_snr (<4.0) and large heading error -> 4 STEER then 1 RUN
+            *[
+                {
+                    "state": "OPEN_WORLD",
+                    "heading_deg": 0.0,
+                    "heading_iou": 0.8,
+                    "camera_deg": 90.0,
+                    "camera_snr": 2.5,
+                    "has_f_prompt": False,
+                    "quest": {"found": True, "deg": 90.0, "dist_px": 40.0},
+                }
+            ] * 5,
+        ]
+        buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"HSR_BACKEND": "android_scrcpy"}),
+            mock.patch.dict(sys.modules, {"backends": fake_backends, "backends.android_scrcpy": fake_and}),
+            mock.patch.object(auto_story, "classify_state", side_effect=frames),
+            mock.patch.object(auto_story, "_handle_combat", return_value="COMBAT_WAIT") as m_combat,
+            mock.patch.object(auto_story.obs_mod, "detect_minimap_heading", return_value=(0.0, 0.8)),
+            mock.patch.object(auto_story.obs_mod, "compute_minimap_motion", return_value=(0.0, 5.0, False)),
+            mock.patch.object(auto_story.time, "sleep"),
+            mock.patch.object(auto_story.time, "time", side_effect=[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 9999.0, 10000.0]),
+            redirect_stdout(buf),
+        ):
+            rc = auto_story.run_auto_story(max_minutes=1.0)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(m_combat.call_count, 1)
+        events = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
+        step_events = [e for e in events if "step" in e]
+        self.assertEqual(step_events[0]["state"], "COMBAT_DEBOUNCE")
+        self.assertEqual(step_events[1]["state"], "COMBAT")
+        steer_events = [e for e in step_events if e.get("action") == "STEER"]
+        run_events = [e for e in step_events if e.get("action") == "RUN"]
+        self.assertEqual(len(steer_events), 4)
+        self.assertTrue(all(e["src"] == "hdg" for e in steer_events))
+        self.assertEqual([e["streak"] for e in steer_events], [1, 2, 3, 4])
+        self.assertEqual(len(run_events), 1)
+        self.assertEqual(run_events[0]["src"], "hdg")
 
 
 if __name__ == "__main__":

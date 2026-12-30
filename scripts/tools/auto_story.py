@@ -55,6 +55,7 @@ SKIP_LIST_PATH = ROOT_DIR / "cache" / "android" / "auto_story_skipped.json"
 QUEST_TRACKER_TAP = (120, 232)
 QUEST_LIST_ICON_TAP = (28, 158)
 QUEST_CLOSE_BTN_TAP = (1235, 42)
+ICON_SKIP_TAP = (972, 48)
 QUEST_HEADERS_IGNORE = (
     "开拓任务", "开拓续闻", "冒险任务", "同行任务", "日常任务", "任务列表",
     "全部任务", "已追踪", "追踪中", "已完成", "推荐", "任务",
@@ -293,8 +294,23 @@ def _safe_tap(and_b, x: int, y: int, text: str = "", explicit_kws: list[str] | N
 
 def _handle_ui_or_dialogue(im, and_b, allow_skip: bool = True) -> str:
     w, h = im.size
-    # 1. Top-right skip button (`跳过`)
+    # 0. Escape accidental Team Setup page (e.g. triggered by false-positive combat tap)
+    bot_hits = _find_ocr_hits(im, (int(w * 0.55), int(h * 0.80), int(w * 0.98), int(h * 0.98)))
+    if any("快速编队" in x["text"] or "已启用" in x["text"] for x in bot_hits):
+        and_b.pad_btn("b", 200)
+        time.sleep(0.7)
+        return "ESCAPE_TEAM_SETUP"
+
+    # 1. Skip handling (existing popup -> top-right text -> gamepad icon-only `>|`)
     if allow_skip:
+        pop_hits = _find_ocr_hits(im, (int(w * 0.25), int(h * 0.20), int(w * 0.78), int(h * 0.78)))
+        if any("是否跳过" in x["text"] for x in pop_hits):
+            for mh in pop_hits:
+                if "确认" in mh["text"] or "确定" in mh["text"]:
+                    _safe_tap(and_b, mh["x"], mh["y"], mh["text"], ["确认", "确定"])
+                    time.sleep(0.9)
+                    return "SKIP_POPUP_CONFIRMED"
+
         top_hits = _find_ocr_hits(im, (int(w * 0.72), 0, w, int(h * 0.16)))
         for hit in top_hits:
             if "跳过" in hit["text"]:
@@ -309,6 +325,23 @@ def _handle_ui_or_dialogue(im, and_b, allow_skip: bool = True) -> str:
                             time.sleep(0.8)
                             return "SKIP_CONFIRMED"
                     return "SKIP_TAPPED"
+
+        # Gamepad-mode icon-only Skip button `>|` at (972, 48), guarded by `(A) 继续` in bottom-right
+        br_hits = _find_ocr_hits(im, (int(w * 0.86), int(h * 0.90), w, h))
+        if any("继续" in x["text"] for x in br_hits):
+            and_b.tap(*ICON_SKIP_TAP)
+            time.sleep(0.65)
+            im2 = and_b.capture_pil_image()
+            mid_hits = _find_ocr_hits(im2, (int(w * 0.25), int(h * 0.22), int(w * 0.78), int(h * 0.78)))
+            if any("是否跳过" in mh["text"] for mh in mid_hits):
+                for mh in mid_hits:
+                    if "确认" in mh["text"] or "确定" in mh["text"]:
+                        _safe_tap(and_b, mh["x"], mh["y"], mh["text"], ["确认", "确定"])
+                        time.sleep(1.0)
+                        return "ICON_SKIP_CONFIRMED"
+            # Even if skip icon wasn't available for this line, advance safely
+            and_b.pad_btn("a", 250)
+            return "ICON_SKIP_FALLBACK_A"
 
     # 2. Dialogue choices on right-mid area (avoid bottom-left buttons)
     choice_hits = _find_ocr_hits(im, (int(w * 0.56), int(h * 0.36), int(w * 0.96), int(h * 0.78)))
@@ -345,15 +378,18 @@ def _handle_combat(combat: dict[str, Any], and_b) -> str:
     return "+".join(actions) if actions else "COMBAT_WAIT"
 
 
-def _turn_step(and_b, delta_deg: float, cal: dict[str, Any]) -> None:
+def _turn_step(and_b, delta_deg: float, cal: dict[str, Any]) -> int:
     mag = int(cal.get("right_stick_magnitude", 32000))
-    rate = float(cal.get("deg_per_sec_cw" if delta_deg >= 0 else "deg_per_sec_ccw") or cal.get("deg_per_sec") or 150.0)
-    gain = 0.85 if abs(delta_deg) > 25.0 else 0.72
-    step = max(-170.0, min(170.0, delta_deg * gain))
-    ms = max(80, int(round(abs(step) / max(20.0, rate) * 1000.0)))
+    # Damped right-stick gain prevents overshooting/oscillation under scrcpy frame latency
+    base_rate = float(cal.get("deg_per_sec_cw" if delta_deg >= 0 else "deg_per_sec_ccw") or cal.get("deg_per_sec") or 150.0)
+    eff_rate = max(base_rate * 1.9, 290.0)
+    gain = 0.68 if abs(delta_deg) > 40.0 else 0.58
+    step = max(-165.0, min(165.0, delta_deg * gain))
+    ms = max(60, min(420, int(round(abs(step) / eff_rate * 1000.0))))
     rx = mag if step >= 0 else -mag
     and_b.pad_stick(0, 0, rx, 0, ms)
-    time.sleep(0.18)
+    time.sleep(0.22)
+    return ms
 
 
 def run_auto_story(
@@ -385,6 +421,8 @@ def run_auto_story(
     step_num = 0
     stuck_streak = 0
     no_marker_streak = 0
+    steer_streak = 0
+    combat_streak = 0
     quests_switched = 0
     last_state = None
     last_im = None
@@ -411,6 +449,12 @@ def run_auto_story(
             state = info["state"]
 
             if state == "COMBAT":
+                combat_streak += 1
+                steer_streak = 0
+                if combat_streak < 2:
+                    print(json.dumps({"step": step_num, "state": "COMBAT_DEBOUNCE", "streak": combat_streak}), flush=True)
+                    time.sleep(0.5)
+                    continue
                 and_b.pad_reset()
                 act = _handle_combat(info["combat"], and_b)
                 stuck_streak = 0
@@ -418,8 +462,10 @@ def run_auto_story(
                 print(json.dumps({"step": step_num, "state": state, "action": act}), flush=True)
                 last_state = state
                 continue
+            combat_streak = 0
 
             if state == "UI_OR_DIALOGUE":
+                steer_streak = 0
                 and_b.pad_reset()
                 # Detect frozen non-open-world screens (menus where A does nothing, e.g. character/team page)
                 gray = np.asarray(im.convert("L").resize((64, 36)), dtype=np.int16) if np is not None else None
@@ -452,6 +498,7 @@ def run_auto_story(
 
             # OPEN_WORLD
             if info["has_f_prompt"]:
+                steer_streak = 0
                 and_b.pad_reset()
                 f_txt = obs_mod.ocr_f_prompt_text(im) or ""
                 if not ui_coords.is_blocked_text(f_txt)[0]:
@@ -463,6 +510,7 @@ def run_auto_story(
 
             q = info["quest"]
             if not q["found"]:
+                steer_streak = 0
                 no_marker_streak += 1
                 and_b.pad_reset()
                 if no_marker_streak == 2:
@@ -491,16 +539,20 @@ def run_auto_story(
                 continue
 
             no_marker_streak = 0
-            cam = info["camera_deg"] if info["camera_deg"] >= 0 else info["heading_deg"]
+            use_cam = info["camera_deg"] >= 0 and info.get("camera_snr", 0.0) >= 4.0
+            cam = info["camera_deg"] if use_cam else info["heading_deg"]
+            src = "cam" if use_cam else "hdg"
             target_deg = q["deg"]
             err = angle_diff_deg(cam, target_deg) if cam >= 0 else 0.0
 
-            if abs(err) > 18.0:
+            if abs(err) > 18.0 and steer_streak < 4:
+                steer_streak += 1
                 and_b.pad_reset()
-                _turn_step(and_b, err, cal)
-                print(json.dumps({"step": step_num, "state": state, "action": "STEER", "cam": round(cam, 1), "target": target_deg, "err": round(err, 1)}), flush=True)
+                turn_ms = _turn_step(and_b, err, cal)
+                print(json.dumps({"step": step_num, "state": state, "action": "STEER", "src": src, "cam": round(cam, 1), "target": target_deg, "err": round(err, 1), "turn_ms": turn_ms, "streak": steer_streak}), flush=True)
                 continue
 
+            steer_streak = 0
             # Sprint toward the yellow quest marker for ~1.1s, then check motion
             run_ms = 750 if (q["dist_px"] is not None and q["dist_px"] < 26.0) else 1200
             and_b.pad_set(lx=0, ly=-l_mag, rx=0, ry=0, buttons=rb_mask)
@@ -536,7 +588,7 @@ def run_auto_story(
                     break
             else:
                 stuck_streak = 0
-                print(json.dumps({"step": step_num, "state": state, "action": "RUN", "run_ms": run_ms, "dist_px": q["dist_px"], "moved_px": moved_px}), flush=True)
+                print(json.dumps({"step": step_num, "state": state, "action": "RUN", "run_ms": run_ms, "dist_px": q["dist_px"], "moved_px": moved_px, "src": src, "err": round(err, 1)}), flush=True)
             last_state = state
 
     except KeyboardInterrupt:
