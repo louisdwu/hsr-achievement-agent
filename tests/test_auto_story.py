@@ -252,6 +252,118 @@ class TestAutoStoryAndroidFixes(unittest.TestCase):
         self.assertEqual(len(run_events), 1)
         self.assertEqual(run_events[0]["src"], "hdg")
 
+    def test_is_minigame_2d_detection(self):
+        from unittest import mock
+
+        im = self._make_fake_im()
+        # Case 1: top-left combined title 「二次元JUMP!」难度Ⅱ (short-circuits bottom-right OCR)
+        with mock.patch.object(
+            auto_story,
+            "_find_ocr_hits",
+            return_value=[{"text": "「二次元JUMP!」难度Ⅱ", "x": 120, "y": 24}],
+        ) as m_ocr:
+            self.assertTrue(auto_story.is_minigame_2d(im))
+            self.assertEqual(m_ocr.call_count, 1)
+
+        # Case 2: top-left split tokens 二次元 + jump
+        with mock.patch.object(
+            auto_story,
+            "_find_ocr_hits",
+            return_value=[
+                {"text": "二次元", "x": 80, "y": 24},
+                {"text": "jump", "x": 160, "y": 24},
+            ],
+        ):
+            self.assertTrue(auto_story.is_minigame_2d(im))
+
+        # Case 3: bottom-right Jump / Dash button
+        for kw in ("跳跃", "冲刺"):
+            with mock.patch.object(
+                auto_story,
+                "_find_ocr_hits",
+                side_effect=[[], [{"text": kw, "x": 1140, "y": 540}]],
+            ):
+                self.assertTrue(auto_story.is_minigame_2d(im))
+
+        # Case 4: normal screen without minigame markers
+        with mock.patch.object(auto_story, "_find_ocr_hits", side_effect=[[], []]):
+            self.assertFalse(auto_story.is_minigame_2d(im))
+
+    def test_handle_ui_stops_on_minigame_2d_without_pressing_a(self):
+        from unittest import mock
+
+        im = self._make_fake_im()
+        fake_b = mock.MagicMock()
+        # No team setup, no popup, no top-right skip, no 继续, no safe confirm choice,
+        # then is_minigame_2d matches bottom-right 跳跃
+        ocr_side_effect = [
+            [],  # bottom team setup
+            [],  # popup
+            [],  # top-right skip
+            [],  # bottom-right 继续
+            [],  # dialogue choices
+            [],  # minigame top-left
+            [{"text": "跳跃", "x": 1140, "y": 540}],  # minigame bottom-right
+        ]
+        with mock.patch.object(auto_story, "_find_ocr_hits", side_effect=ocr_side_effect):
+            act = auto_story._handle_ui_or_dialogue(im, fake_b, allow_skip=True)
+        self.assertEqual(act, "MINIGAME_2D")
+        fake_b.pad_btn.assert_not_called()
+        fake_b.tap.assert_not_called()
+
+    def test_run_auto_story_stops_and_saves_debug_on_minigame_2d(self):
+        import io
+        import json
+        import os
+        import tempfile
+        import types
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        fake_im = self._make_fake_im()
+        fake_and = types.SimpleNamespace(
+            BUTTON_BITS={"rb": 5},
+            is_daemon_alive=lambda: (True, {"ok": True}),
+            load_android_calibration=lambda: {"left_stick_magnitude": 32000, "right_stick_magnitude": 32000, "deg_per_sec_cw": 152.0},
+            capture_pil_image=lambda: fake_im,
+            pad_reset=mock.MagicMock(),
+            pad_set=mock.MagicMock(),
+            pad_stick=mock.MagicMock(),
+            pad_btn=mock.MagicMock(),
+            tap=mock.MagicMock(),
+        )
+        fake_backends = types.ModuleType("backends")
+        fake_backends.android_scrcpy = fake_and
+
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as td:
+            debug_path = pathlib.Path(td) / "auto_story_stop.jpg"
+            with (
+                mock.patch.dict(os.environ, {"HSR_BACKEND": "android_scrcpy"}),
+                mock.patch.dict(sys.modules, {"backends": fake_backends, "backends.android_scrcpy": fake_and}),
+                mock.patch.object(auto_story, "DEBUG_OUT", debug_path),
+                mock.patch.object(auto_story, "classify_state", return_value={"state": "UI_OR_DIALOGUE", "heading_iou": 0.05, "combat": None}),
+                mock.patch.object(auto_story, "_handle_ui_or_dialogue", return_value="MINIGAME_2D"),
+                mock.patch.object(auto_story.time, "sleep"),
+                mock.patch.object(auto_story.time, "time", side_effect=[0.0, 1.0, 2.0]),
+                redirect_stdout(buf),
+            ):
+                rc = auto_story.run_auto_story(max_minutes=1.0)
+
+        self.assertEqual(rc, 0)
+        # pad_reset called at entry, on MINIGAME_2D exit, and in finally
+        self.assertGreaterEqual(fake_and.pad_reset.call_count, 2)
+        fake_and.pad_btn.assert_not_called()
+        fake_im.save.assert_called_once_with(str(debug_path), "JPEG", quality=80)
+        events = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
+        stop_evt = [e for e in events if e.get("step") == 1][0]
+        self.assertEqual(stop_evt["state"], "MINIGAME_2D")
+        self.assertEqual(stop_evt["action"], "STOP_NEED_VISION")
+        summary = events[-1]
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["stop_reason"], "MINIGAME_2D_NEED_VISION")
+        self.assertEqual(summary["last_state"], "MINIGAME_2D")
+
 
 if __name__ == "__main__":
     unittest.main()

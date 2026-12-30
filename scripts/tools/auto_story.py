@@ -294,6 +294,22 @@ def _safe_tap(and_b, x: int, y: int, text: str = "", explicit_kws: list[str] | N
     return True
 
 
+def is_minigame_2d(im) -> bool:
+    """Detect 2D side-scrolling minigames (e.g. 「二次元JUMP!」) via OCR.
+
+    Caller must ensure no minimap is visible (heading_iou < 0.30).
+    """
+    w, h = im.size
+    tl_hits = _find_ocr_hits(im, (0, 0, int(w * 0.30), int(h * 0.12)))
+    tl_text = "".join(x.get("text", "") for x in tl_hits)
+    tl_upper = tl_text.upper()
+    if "二次元JUMP" in tl_upper or ("二次元" in tl_text and "JUMP" in tl_upper):
+        return True
+
+    br_hits = _find_ocr_hits(im, (int(w * 0.72), int(h * 0.62), w, int(h * 0.92)))
+    return any(("跳跃" in x.get("text", "")) or ("冲刺" in x.get("text", "")) for x in br_hits)
+
+
 def _handle_ui_or_dialogue(im, and_b, allow_skip: bool = True) -> str:
     w, h = im.size
     # 0. Escape accidental Team Setup page (e.g. triggered by false-positive combat tap)
@@ -359,6 +375,10 @@ def _handle_ui_or_dialogue(im, and_b, allow_skip: bool = True) -> str:
         if any(k in c0["text"] for k in ("确认", "确定", "继续", "开始")):
             _safe_tap(and_b, c0["x"], c0["y"], c0["text"], [c0["text"]])
             return f"TAP_CONFIRM:{c0['text']}"
+
+    # 2.5 Guard against 2D side-scrolling minigames where A means Jump instead of Advance
+    if is_minigame_2d(im):
+        return "MINIGAME_2D"
 
     # 3. Default dialogue advance via gamepad A (safe on non-open-world screens)
     and_b.pad_btn("a", 250)
@@ -488,6 +508,12 @@ def run_auto_story(
                     last_state = state
                     continue
                 act = _handle_ui_or_dialogue(im, and_b, allow_skip=allow_skip)
+                if act == "MINIGAME_2D":
+                    and_b.pad_reset()
+                    stop_reason = "MINIGAME_2D_NEED_VISION"
+                    print(json.dumps({"step": step_num, "state": "MINIGAME_2D", "action": "STOP_NEED_VISION"}), flush=True)
+                    last_state = "MINIGAME_2D"
+                    break
                 stuck_streak = 0
                 no_marker_streak = 0
                 print(json.dumps({"step": step_num, "state": state, "action": act}), flush=True)
