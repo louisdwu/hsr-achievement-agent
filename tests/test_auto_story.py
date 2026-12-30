@@ -364,6 +364,132 @@ class TestAutoStoryAndroidFixes(unittest.TestCase):
         self.assertEqual(summary["stop_reason"], "MINIGAME_2D_NEED_VISION")
         self.assertEqual(summary["last_state"], "MINIGAME_2D")
 
+    def test_run_auto_story_no_progress_wall_loop_stops(self):
+        import io
+        import json
+        import os
+        import tempfile
+        import types
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        fake_im = self._make_fake_im()
+        fake_and = types.SimpleNamespace(
+            BUTTON_BITS={"rb": 5},
+            is_daemon_alive=lambda: (True, {"ok": True}),
+            load_android_calibration=lambda: {"left_stick_magnitude": 32000, "right_stick_magnitude": 32000, "deg_per_sec_cw": 152.0},
+            capture_pil_image=lambda: fake_im,
+            pad_reset=mock.MagicMock(),
+            pad_set=mock.MagicMock(),
+            pad_stick=mock.MagicMock(),
+            pad_btn=mock.MagicMock(),
+            tap=mock.MagicMock(),
+        )
+        fake_backends = types.ModuleType("backends")
+        fake_backends.android_scrcpy = fake_and
+
+        dists = [50.0, 45.2, 49.6, 44.7, 50.2, 44.3, 49.8, 46.5, 50.6, 45.2, 50.7]
+        frames = [
+            {
+                "state": "OPEN_WORLD",
+                "heading_deg": 90.0,
+                "heading_iou": 0.8,
+                "camera_deg": 90.0,
+                "camera_snr": 10.0,
+                "has_f_prompt": False,
+                "quest": {"found": True, "deg": 90.0, "dist_px": d},
+            }
+            for d in dists
+        ]
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as td:
+            debug_path = pathlib.Path(td) / "auto_story_stop.jpg"
+            with (
+                mock.patch.dict(os.environ, {"HSR_BACKEND": "android_scrcpy"}),
+                mock.patch.dict(sys.modules, {"backends": fake_backends, "backends.android_scrcpy": fake_and}),
+                mock.patch.object(auto_story, "DEBUG_OUT", debug_path),
+                mock.patch.object(auto_story, "classify_state", side_effect=frames),
+                mock.patch.object(auto_story.obs_mod, "detect_minimap_heading", return_value=(90.0, 0.8)),
+                mock.patch.object(auto_story.obs_mod, "compute_minimap_motion", return_value=(0.0, 3.2, False)),
+                mock.patch.object(auto_story.time, "sleep"),
+                mock.patch.object(auto_story.time, "time", side_effect=[float(i) for i in range(30)]),
+                redirect_stdout(buf),
+            ):
+                rc = auto_story.run_auto_story(max_minutes=1.0, max_no_progress_rounds=8)
+
+        self.assertEqual(rc, 0)
+        events = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
+        stop_evts = [e for e in events if e.get("action") == "NO_PROGRESS_WALL_LOOP"]
+        self.assertEqual(len(stop_evts), 1)
+        self.assertEqual(stop_evts[0]["state"], "OPEN_WORLD")
+        self.assertEqual(stop_evts[0]["best_dist_px"], 45.2)
+        self.assertEqual(stop_evts[0]["dist_px"], 45.2)
+        self.assertEqual(stop_evts[0]["rounds"], 8)
+        summary = events[-1]
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["stop_reason"], "NO_PROGRESS_WALL_LOOP")
+        self.assertEqual(summary["last_state"], "OPEN_WORLD")
+        fake_im.save.assert_called_once_with(str(debug_path), "JPEG", quality=80)
+
+    def test_run_auto_story_progress_does_not_trigger_wall_loop(self):
+        import io
+        import json
+        import os
+        import types
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        fake_im = self._make_fake_im()
+        fake_and = types.SimpleNamespace(
+            BUTTON_BITS={"rb": 5},
+            is_daemon_alive=lambda: (True, {"ok": True}),
+            load_android_calibration=lambda: {"left_stick_magnitude": 32000, "right_stick_magnitude": 32000, "deg_per_sec_cw": 152.0},
+            capture_pil_image=lambda: fake_im,
+            pad_reset=mock.MagicMock(),
+            pad_set=mock.MagicMock(),
+            pad_stick=mock.MagicMock(),
+            pad_btn=mock.MagicMock(),
+            tap=mock.MagicMock(),
+        )
+        fake_backends = types.ModuleType("backends")
+        fake_backends.android_scrcpy = fake_and
+
+        dists = [55.0, 50.5, 46.0, 41.5, 37.0, 32.5, 28.0, 23.5, 19.0, 14.5]
+        frames = [
+            {
+                "state": "OPEN_WORLD",
+                "heading_deg": 90.0,
+                "heading_iou": 0.8,
+                "camera_deg": 90.0,
+                "camera_snr": 10.0,
+                "has_f_prompt": False,
+                "quest": {"found": True, "deg": 90.0, "dist_px": d},
+            }
+            for d in dists
+        ]
+        # t0=0.0, deadline=60.0 -> allow 10 loop iterations then exit MAX_TIME
+        times = [0.0] + [float(i + 1) for i in range(len(dists))] + [9999.0, 10000.0]
+        buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"HSR_BACKEND": "android_scrcpy"}),
+            mock.patch.dict(sys.modules, {"backends": fake_backends, "backends.android_scrcpy": fake_and}),
+            mock.patch.object(auto_story, "classify_state", side_effect=frames),
+            mock.patch.object(auto_story.obs_mod, "detect_minimap_heading", return_value=(90.0, 0.8)),
+            mock.patch.object(auto_story.obs_mod, "compute_minimap_motion", return_value=(0.0, 5.0, False)),
+            mock.patch.object(auto_story.time, "sleep"),
+            mock.patch.object(auto_story.time, "time", side_effect=times),
+            redirect_stdout(buf),
+        ):
+            rc = auto_story.run_auto_story(max_minutes=1.0, max_no_progress_rounds=8)
+
+        self.assertEqual(rc, 0)
+        events = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
+        self.assertEqual([e for e in events if e.get("action") == "NO_PROGRESS_WALL_LOOP"], [])
+        self.assertEqual(len([e for e in events if e.get("action") == "RUN"]), len(dists))
+        summary = events[-1]
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["stop_reason"], "MAX_TIME")
+
 
 if __name__ == "__main__":
     unittest.main()

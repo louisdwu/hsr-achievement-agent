@@ -419,6 +419,7 @@ def run_auto_story(
     allow_skip: bool = True,
     allow_combat_auto: bool = True,
     max_stall_rounds: int = 8,
+    max_no_progress_rounds: int = 8,
     auto_next_quest: bool = True,
     max_quest_switches: int = 10,
 ) -> int:
@@ -445,6 +446,8 @@ def run_auto_story(
     no_marker_streak = 0
     steer_streak = 0
     combat_streak = 0
+    best_dist_px: float | None = None
+    no_progress_rounds: int = 0
     quests_switched = 0
     last_state = None
     last_im = None
@@ -457,6 +460,7 @@ def run_auto_story(
         "max_minutes": max_minutes,
         "allow_skip": allow_skip,
         "allow_combat_auto": allow_combat_auto,
+        "max_no_progress_rounds": max_no_progress_rounds,
         "auto_next_quest": auto_next_quest,
         "max_quest_switches": max_quest_switches,
         "skipped_loaded": len(skipped_quests),
@@ -481,6 +485,8 @@ def run_auto_story(
                 act = _handle_combat(info["combat"], and_b)
                 stuck_streak = 0
                 no_marker_streak = 0
+                best_dist_px = None
+                no_progress_rounds = 0
                 print(json.dumps({"step": step_num, "state": state, "action": act}), flush=True)
                 last_state = state
                 continue
@@ -505,6 +511,8 @@ def run_auto_story(
                     prev_ui_gray = None
                     stuck_streak = 0
                     no_marker_streak = 0
+                    best_dist_px = None
+                    no_progress_rounds = 0
                     last_state = state
                     continue
                 act = _handle_ui_or_dialogue(im, and_b, allow_skip=allow_skip)
@@ -516,6 +524,8 @@ def run_auto_story(
                     break
                 stuck_streak = 0
                 no_marker_streak = 0
+                best_dist_px = None
+                no_progress_rounds = 0
                 print(json.dumps({"step": step_num, "state": state, "action": act}), flush=True)
                 last_state = state
                 time.sleep(0.45)
@@ -534,6 +544,8 @@ def run_auto_story(
                     print(json.dumps({"step": step_num, "state": state, "action": "INTERACT_A", "f_text": f_txt}, ensure_ascii=False), flush=True)
                     time.sleep(0.9)
                     stuck_streak = 0
+                    best_dist_px = None
+                    no_progress_rounds = 0
                     continue
 
             q = info["quest"]
@@ -558,6 +570,8 @@ def run_auto_story(
                         quests_switched += 1
                         no_marker_streak = 0
                         stuck_streak = 0
+                        best_dist_px = None
+                        no_progress_rounds = 0
                         continue
                     stop_reason = "NO_QUEST_MARKER"
                     break
@@ -610,6 +624,8 @@ def run_auto_story(
                         quests_switched += 1
                         no_marker_streak = 0
                         stuck_streak = 0
+                        best_dist_px = None
+                        no_progress_rounds = 0
                         continue
                     stop_reason = "STUCK_MAX_ROUNDS"
                     last_im = im_after
@@ -617,6 +633,28 @@ def run_auto_story(
             else:
                 stuck_streak = 0
                 print(json.dumps({"step": step_num, "state": state, "action": "RUN", "run_ms": run_ms, "dist_px": q["dist_px"], "moved_px": moved_px, "src": src, "err": round(err, 1)}), flush=True)
+
+            dist_px = q["dist_px"]
+            if dist_px is not None:
+                if best_dist_px is None or dist_px < best_dist_px - 4.0:
+                    best_dist_px = dist_px
+                    no_progress_rounds = 0
+                else:
+                    no_progress_rounds += 1
+                    if max_no_progress_rounds > 0 and no_progress_rounds >= max_no_progress_rounds:
+                        and_b.pad_reset()
+                        print(json.dumps({
+                            "step": step_num,
+                            "state": "OPEN_WORLD",
+                            "action": "NO_PROGRESS_WALL_LOOP",
+                            "best_dist_px": best_dist_px,
+                            "dist_px": dist_px,
+                            "rounds": no_progress_rounds,
+                        }), flush=True)
+                        stop_reason = "NO_PROGRESS_WALL_LOOP"
+                        last_im = im_after
+                        last_state = state
+                        break
             last_state = state
 
     except KeyboardInterrupt:
@@ -653,6 +691,7 @@ def main() -> int:
     parser.add_argument("--no-skip", action="store_true", help="Do not tap top-right Skip button")
     parser.add_argument("--no-combat-auto", action="store_true", help="Do not auto-enable combat auto-battle/2x")
     parser.add_argument("--max-stall-rounds", type=int, default=8, help="Stop or switch quest after N consecutive stuck recoveries")
+    parser.add_argument("--max-no-progress-rounds", type=int, default=8, help="Stop after N OPEN_WORLD RUN/UNSTICK rounds without quest dist_px shrinking by >4px (0 disables)")
     parser.add_argument("--no-next-quest", action="store_true", help="Do not auto-switch to the next quest when current finishes or stalls")
     parser.add_argument("--max-quest-switches", type=int, default=10, help="Max automatic quest switches per run")
     args = parser.parse_args()
@@ -667,6 +706,7 @@ def main() -> int:
         allow_skip=(not args.no_skip),
         allow_combat_auto=(not args.no_combat_auto),
         max_stall_rounds=args.max_stall_rounds,
+        max_no_progress_rounds=args.max_no_progress_rounds,
         auto_next_quest=(not args.no_next_quest),
         max_quest_switches=args.max_quest_switches,
     )
