@@ -84,43 +84,16 @@ PLANET_ALIASES: dict[str, list[str]] = {
     "匹诺康尼": ["匹诺康尼"],
     "翁法罗斯": ["翁法罗斯"],
     "二相乐园": ["二相乐园", "二相"],
+    "千星城": ["千星城"],
     "星穹列车": ["星穹列车", "观景车厢", "派对车厢"],
     "列车": ["星穹列车"],
 }
 
-# Punctuation/noise stripped during fuzzy Chinese/English OCR comparison
-_STRIP_RE = re.compile(r"[\s·•・\-—_「」『』《》【】\[\]()（）<>.,，。!！?？:：'\"`~～™]+")
-
-
-def norm_text(s: str) -> str:
-    return _STRIP_RE.sub("", s or "").lower()
-
-
-def text_match_score(observed: str, target: str) -> float:
-    """Return similarity score in [0.0, 1.0]; >= 0.72 is treated as a strong match."""
-    a = norm_text(observed)
-    b = norm_text(target)
-    if not a or not b:
-        return 0.0
-    if a == b:
-        return 1.0
-    if b in a:
-        # Reward exact substring match, slightly penalize long noisy containers
-        return max(0.86, min(0.99, len(b) / max(1, len(a)) + 0.35))
-    if a in b and len(a) >= max(2, len(b) - 1):
-        return 0.85
-    # SequenceMatcher handles 1-char OCR confusion (e.g. 阀/阁, 甜/恬)
-    ratio = difflib.SequenceMatcher(None, a, b).ratio()
-    # Bonus if sliding window of target length inside observed matches well
-    if len(a) > len(b) >= 2:
-        best_win = 0.0
-        for i in range(0, len(a) - len(b) + 1):
-            sub = a[i : i + len(b)]
-            r = difflib.SequenceMatcher(None, sub, b).ratio()
-            if r > best_win:
-                best_win = r
-        ratio = max(ratio, best_win)
-    return round(ratio, 3)
+from ui_coords import (  # noqa: E402
+    has_ordinal_conflict as _has_ordinal_conflict,
+    norm_text,
+    text_match_score,
+)
 
 
 def planet_keywords(planet: str) -> list[str]:
@@ -248,29 +221,30 @@ class TeleportRunner:
         if post_ms > 0:
             time.sleep(post_ms / 1000.0)
 
-    def _to_client(self, x: int, y: int) -> tuple[int, int]:
-        """Convert grabber-native pixels to 2560x1440 logical client coords (works in both windowed and 4K borderless)."""
-        return int(round(x / self.sx)), int(round(y / self.sy))
+    def _to_screen(self, x: int, y: int) -> tuple[int, int]:
+        ox = self.grabber.x if self.grabber is not None else 0
+        oy = self.grabber.y if self.grabber is not None else 0
+        return ox + int(x), oy + int(y)
 
     def click(self, x: int, y: int, post_ms: int = 400):
         self.ensure_safe()
-        lx, ly = self._to_client(int(x), int(y))
-        nav_ctrl.click_at(lx, ly, btn="left", hold_ms=65)
+        sx, sy = self._to_screen(x, y)
+        nav_ctrl.click_at(sx, sy, btn="left", hold_ms=65, ref_coords=False)
         if post_ms > 0:
             time.sleep(post_ms / 1000.0)
 
     def drag(self, x1: int, y1: int, x2: int, y2: int, dur_ms: int = 320, post_ms: int = 300):
         self.ensure_safe()
-        a = self._to_client(int(x1), int(y1))
-        b = self._to_client(int(x2), int(y2))
-        nav_ctrl.drag_mouse(a[0], a[1], b[0], b[1], dur_ms=dur_ms)
+        sx1, sy1 = self._to_screen(x1, y1)
+        sx2, sy2 = self._to_screen(x2, y2)
+        nav_ctrl.drag_mouse(sx1, sy1, sx2, sy2, dur_ms=dur_ms, ref_coords=False)
         if post_ms > 0:
             time.sleep(post_ms / 1000.0)
 
     def scroll_at(self, x: int, y: int, delta: int, repeats: int = 1, gap_ms: int = 70, post_ms: int = 280):
         self.ensure_safe()
-        lx, ly = self._to_client(int(x), int(y))
-        nav_ctrl.move_to(lx, ly)
+        sx, sy = self._to_screen(x, y)
+        nav_ctrl.move_to(sx, sy, ref_coords=False)
         time.sleep(0.05)
         for _ in range(max(1, repeats)):
             self.ensure_safe()
@@ -457,19 +431,20 @@ class TeleportRunner:
             self.log(f"Opening 星轨航图 at ({sx}, {sy})")
             self.click(sx, sy, post_ms=1000)
 
-        # Search for planet name in Star Rail Map (with horizontal drag sweep fallback)
+        # Search for planet name in Star Rail Map (full left/right sweep reaches far-left Herta from far-right V4.8 maps)
         drag_sweeps = [
             None,
-            (self.px(1800), self.py(720), self.px(700), self.py(720)),
-            (self.px(700), self.py(720), self.px(1900), self.py(720)),
-            (self.px(700), self.py(720), self.px(1900), self.py(720)),
+            (self.px(1800), self.py(720), self.px(650), self.py(720)),
+            (self.px(650), self.py(720), self.px(1950), self.py(720)),
+            (self.px(650), self.py(720), self.px(1950), self.py(720)),
+            (self.px(650), self.py(720), self.px(1950), self.py(720)),
         ]
         for idx, sweep in enumerate(drag_sweeps):
             if sweep is not None:
                 self.log(f"Panning 星轨航图 sweep #{idx}")
                 self.drag(*sweep, dur_ms=420, post_ms=500)
             im = self.grab_pil()
-            items = self.ocr_region(im, self.box(0, 150, 2460, 1340), scale=0.75)
+            items = self.ocr_region(im, self.box(0, 120, 2540, 1340), scale=0.75)
             hit, sc = self.find_best_ocr(items, kws, threshold=0.70)
             if hit is not None:
                 self.log(f"Clicking planet '{hit['text']}' (score={sc}) at ({hit['cx']}, {hit['cy']})")
