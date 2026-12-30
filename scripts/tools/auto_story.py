@@ -232,7 +232,7 @@ def find_quest_marker_on_minimap(im) -> dict[str, Any]:
 def classify_state(im, allow_combat: bool = True) -> dict[str, Any]:
     """Classify current frame into OPEN_WORLD / COMBAT / UI_OR_DIALOGUE."""
     hdg, iou = obs_mod.detect_minimap_heading(im)
-    if iou >= 0.45:
+    if iou >= 0.30:
         cam, snr = obs_mod.detect_minimap_camera(im)
         has_f, f_ratio = obs_mod.detect_f_prompt(im)
         q = find_quest_marker_on_minimap(im)
@@ -326,7 +326,7 @@ def _handle_ui_or_dialogue(im, and_b, allow_skip: bool = True) -> str:
             return f"TAP_CONFIRM:{c0['text']}"
 
     # 3. Default dialogue advance via gamepad A (safe on non-open-world screens)
-    and_b.pad_btn("a", 120)
+    and_b.pad_btn("a", 250)
     return "PRESS_A"
 
 
@@ -388,6 +388,8 @@ def run_auto_story(
     quests_switched = 0
     last_state = None
     last_im = None
+    prev_ui_gray = None
+    ui_static_streak = 0
     stop_reason = "MAX_TIME"
 
     print(json.dumps({
@@ -419,6 +421,24 @@ def run_auto_story(
 
             if state == "UI_OR_DIALOGUE":
                 and_b.pad_reset()
+                # Detect frozen non-open-world screens (menus where A does nothing, e.g. character/team page)
+                gray = np.asarray(im.convert("L").resize((64, 36)), dtype=np.int16) if np is not None else None
+                if gray is not None and prev_ui_gray is not None:
+                    diff = float(np.abs(gray - prev_ui_gray).mean())
+                    ui_static_streak = ui_static_streak + 1 if diff < 1.0 else 0
+                else:
+                    ui_static_streak = 0
+                prev_ui_gray = gray
+                if ui_static_streak >= 5:
+                    and_b.pad_btn("b", 200)
+                    time.sleep(0.6)
+                    print(json.dumps({"step": step_num, "state": state, "action": "UI_STUCK_BACK", "streak": ui_static_streak}), flush=True)
+                    ui_static_streak = 0
+                    prev_ui_gray = None
+                    stuck_streak = 0
+                    no_marker_streak = 0
+                    last_state = state
+                    continue
                 act = _handle_ui_or_dialogue(im, and_b, allow_skip=allow_skip)
                 stuck_streak = 0
                 no_marker_streak = 0
@@ -426,6 +446,9 @@ def run_auto_story(
                 last_state = state
                 time.sleep(0.45)
                 continue
+
+            ui_static_streak = 0
+            prev_ui_gray = None
 
             # OPEN_WORLD
             if info["has_f_prompt"]:
