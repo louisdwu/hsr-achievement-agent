@@ -325,9 +325,10 @@ def _handle_ui_or_dialogue(im, and_b, allow_skip: bool = True) -> str:
         if any("是否跳过" in x["text"] for x in pop_hits):
             for mh in pop_hits:
                 if "确认" in mh["text"] or "确定" in mh["text"]:
-                    _safe_tap(and_b, mh["x"], mh["y"], mh["text"], ["确认", "确定"])
-                    time.sleep(0.9)
-                    return "SKIP_POPUP_CONFIRMED"
+                    if not ui_coords.is_blocked_text(mh["text"], ["确认", "确定", "跳过"])[0]:
+                        and_b.pad_btn("a", 200)
+                        time.sleep(0.9)
+                        return "SKIP_POPUP_CONFIRMED"
 
         top_hits = _find_ocr_hits(im, (int(w * 0.72), 0, w, int(h * 0.16)))
         for hit in top_hits:
@@ -339,9 +340,10 @@ def _handle_ui_or_dialogue(im, and_b, allow_skip: bool = True) -> str:
                     mid_hits = _find_ocr_hits(im2, (int(w * 0.25), int(h * 0.45), int(w * 0.85), int(h * 0.82)))
                     for mh in mid_hits:
                         if mh["text"] in ("确认", "跳过", "确定") or "确认" in mh["text"]:
-                            _safe_tap(and_b, mh["x"], mh["y"], mh["text"], ["确认", "跳过", "确定"])
-                            time.sleep(0.8)
-                            return "SKIP_CONFIRMED"
+                            if not ui_coords.is_blocked_text(mh["text"], ["确认", "确定", "跳过"])[0]:
+                                and_b.pad_btn("a", 200)
+                                time.sleep(0.9)
+                                return "SKIP_CONFIRMED"
                     return "SKIP_TAPPED"
 
         # Gamepad-mode icon-only Skip button `>|` at (972, 48), guarded by `(A) 继续` in bottom-right
@@ -354,9 +356,10 @@ def _handle_ui_or_dialogue(im, and_b, allow_skip: bool = True) -> str:
             if any("是否跳过" in mh["text"] for mh in mid_hits):
                 for mh in mid_hits:
                     if "确认" in mh["text"] or "确定" in mh["text"]:
-                        _safe_tap(and_b, mh["x"], mh["y"], mh["text"], ["确认", "确定"])
-                        time.sleep(1.0)
-                        return "ICON_SKIP_CONFIRMED"
+                        if not ui_coords.is_blocked_text(mh["text"], ["确认", "确定", "跳过"])[0]:
+                            and_b.pad_btn("a", 200)
+                            time.sleep(0.9)
+                            return "ICON_SKIP_CONFIRMED"
             # Even if skip icon wasn't available for this line, advance safely
             and_b.pad_btn("a", 250)
             return "ICON_SKIP_FALLBACK_A"

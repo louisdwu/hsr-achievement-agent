@@ -144,11 +144,59 @@ class TestAutoStoryAndroidFixes(unittest.TestCase):
         ]
         with (
             mock.patch.object(auto_story, "_find_ocr_hits", side_effect=ocr_side_effect),
-            mock.patch.object(auto_story.time, "sleep"),
+            mock.patch.object(auto_story.time, "sleep") as m_sleep,
         ):
             act = auto_story._handle_ui_or_dialogue(im, fake_b, allow_skip=True)
         self.assertEqual(act, "SKIP_POPUP_CONFIRMED")
-        fake_b.tap.assert_called_once_with(760, 460)
+        fake_b.pad_btn.assert_called_once_with("a", 200)
+        fake_b.tap.assert_not_called()
+        m_sleep.assert_called_once_with(0.9)
+
+    def test_handle_ui_text_skip_confirmed(self):
+        from unittest import mock
+
+        im = self._make_fake_im()
+        fake_b = mock.MagicMock()
+        fake_b.capture_pil_image.return_value = im
+        ocr_side_effect = [
+            [],  # bottom team setup
+            [],  # open popup
+            [{"text": "跳过", "x": 1180, "y": 48}],  # top-right text 跳过
+            [{"text": "是否跳过当前段落对话", "x": 640, "y": 300}, {"text": "确认", "x": 760, "y": 460}],
+        ]
+        with (
+            mock.patch.object(auto_story, "_find_ocr_hits", side_effect=ocr_side_effect),
+            mock.patch.object(auto_story.time, "sleep") as m_sleep,
+        ):
+            act = auto_story._handle_ui_or_dialogue(im, fake_b, allow_skip=True)
+        self.assertEqual(act, "SKIP_CONFIRMED")
+        fake_b.tap.assert_called_once_with(1180, 48)
+        fake_b.pad_btn.assert_called_once_with("a", 200)
+        self.assertEqual([c.args for c in m_sleep.call_args_list], [(0.55,), (0.9,)])
+
+    def test_handle_ui_skip_popup_blocks_redline_text(self):
+        from unittest import mock
+
+        im = self._make_fake_im()
+        fake_b = mock.MagicMock()
+        ocr_side_effect = [
+            [],  # bottom team setup
+            [{"text": "是否跳过当前段落对话", "x": 640, "y": 300}, {"text": "一键领取确认", "x": 760, "y": 460}],
+            [],  # top-right text 跳过
+            [],  # bottom-right 继续
+            [],  # dialogue choices
+            [],  # minigame top-left
+            [],  # minigame bottom-right
+        ]
+        with (
+            mock.patch.object(auto_story, "_find_ocr_hits", side_effect=ocr_side_effect),
+            mock.patch.object(auto_story.time, "sleep"),
+        ):
+            act = auto_story._handle_ui_or_dialogue(im, fake_b, allow_skip=True)
+        self.assertNotEqual(act, "SKIP_POPUP_CONFIRMED")
+        fake_b.tap.assert_not_called()
+        for call in fake_b.pad_btn.call_args_list:
+            self.assertNotEqual(call.args, ("a", 200))
 
     def test_handle_ui_icon_skip_confirmed_and_fallback(self):
         from unittest import mock
@@ -157,7 +205,7 @@ class TestAutoStoryAndroidFixes(unittest.TestCase):
         fake_b = mock.MagicMock()
         fake_b.capture_pil_image.return_value = im
 
-        # Case 1: bottom-right shows 继续, tapping (972, 48) opens popup -> confirm
+        # Case 1: bottom-right shows 继续, tapping (972, 48) opens popup -> confirm with gamepad A
         ocr_confirm = [
             [],  # bottom team setup
             [],  # open popup
@@ -167,12 +215,13 @@ class TestAutoStoryAndroidFixes(unittest.TestCase):
         ]
         with (
             mock.patch.object(auto_story, "_find_ocr_hits", side_effect=ocr_confirm),
-            mock.patch.object(auto_story.time, "sleep"),
+            mock.patch.object(auto_story.time, "sleep") as m_sleep,
         ):
             act = auto_story._handle_ui_or_dialogue(im, fake_b, allow_skip=True)
         self.assertEqual(act, "ICON_SKIP_CONFIRMED")
-        self.assertEqual(fake_b.tap.call_args_list[0].args, (972, 48))
-        self.assertEqual(fake_b.tap.call_args_list[1].args, (760, 460))
+        fake_b.tap.assert_called_once_with(972, 48)
+        fake_b.pad_btn.assert_called_once_with("a", 200)
+        self.assertEqual([c.args for c in m_sleep.call_args_list], [(0.65,), (0.9,)])
 
         # Case 2: bottom-right shows 继续, tapping (972, 48) shows no popup -> fallback press A
         fake_b.reset_mock()
