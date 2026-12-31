@@ -187,6 +187,7 @@ class TestAutoStoryAndroidFixes(unittest.TestCase):
             [],  # dialogue choices
             [],  # minigame top-left
             [],  # minigame bottom-right
+            [],  # sms close check
         ]
         with (
             mock.patch.object(auto_story, "_find_ocr_hits", side_effect=ocr_side_effect),
@@ -359,6 +360,35 @@ class TestAutoStoryAndroidFixes(unittest.TestCase):
         self.assertEqual(act, "MINIGAME_2D")
         fake_b.pad_btn.assert_not_called()
         fake_b.tap.assert_not_called()
+
+    def test_handle_ui_closes_finished_sms_with_b(self):
+        from unittest import mock
+
+        im = self._make_fake_im()
+        fake_b = mock.MagicMock()
+        ocr_side_effect = [
+            [],  # bottom team setup
+            [],  # popup
+            [],  # top-right skip
+            [],  # bottom-right 继续
+            [],  # dialogue choices
+            [],  # minigame top-left
+            [],  # minigame bottom-right
+            [{"text": "对话结束", "x": 1000, "y": 600}],  # sms close check
+        ]
+        with (
+            mock.patch.object(auto_story, "_find_ocr_hits", side_effect=ocr_side_effect) as m_ocr,
+            mock.patch.object(auto_story.time, "sleep") as m_sleep,
+        ):
+            act = auto_story._handle_ui_or_dialogue(im, fake_b, allow_skip=True)
+        self.assertEqual(act, "SMS_CLOSE_B")
+        self.assertEqual(
+            m_ocr.call_args_list[-1].args[1],
+            (int(1280 * 0.56), int(720 * 0.65), int(1280 * 0.96), int(720 * 0.92)),
+        )
+        fake_b.pad_btn.assert_called_once_with("b", 200)
+        fake_b.tap.assert_not_called()
+        m_sleep.assert_called_once_with(0.8)
 
     def test_run_auto_story_stops_and_saves_debug_on_minigame_2d(self):
         import io

@@ -383,6 +383,13 @@ def _handle_ui_or_dialogue(im, and_b, allow_skip: bool = True) -> str:
     if is_minigame_2d(im):
         return "MINIGAME_2D"
 
+    # 2.6 Close finished SMS/phone message threads with B (A does nothing here)
+    sms_hits = _find_ocr_hits(im, (int(w * 0.56), int(h * 0.65), int(w * 0.96), int(h * 0.92)))
+    if any("对话结束" in x.get("text", "") for x in sms_hits):
+        and_b.pad_btn("b", 200)
+        time.sleep(0.8)
+        return "SMS_CLOSE_B"
+
     # 3. Default dialogue advance via gamepad A (safe on non-open-world screens)
     and_b.pad_btn("a", 250)
     return "PRESS_A"
