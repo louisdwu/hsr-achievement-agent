@@ -1463,26 +1463,28 @@ class TeleportRunner:
             result["reason"] = "LANDING_NOT_CONFIRMED"
         return result
 
-    def find_gold_quest_diamond(
+    #: Reference-space x of the right-side submap list panel's left edge.  The
+    #: panel carries its own gold UI (row-indicator chevrons, quest-diamond
+    #: glyphs) that must never be mistaken for the map's quest diamond.
+    #: Measured on f1.jpg 2026-12-31: left edge ~865 @720p -> ~1730 reference;
+    #: 1724 (862 @720p) leaves a small safety margin while staying clear of the
+    #: real diamond (780 @720p on f1.jpg).
+    SUBMAP_PANEL_LEFT_REF = 1724
+
+    def _find_gold_quest_candidates(
         self,
         im: Image.Image,
         player_xy: tuple[float, float] | None = None,
-    ) -> dict[str, Any]:
-        """Find the golden quest-tracking diamond on the big map canvas.
+    ) -> list[dict[str, Any]]:
+        """Return gold quest-diamond candidates on the big map, nearest first.
 
-        HSV gate (measured on 悬锋城 2026-12-31): H 15-45, S>=85, V>=160; among the
-        surviving blobs we take the one nearest to the blue player arrow.  Blobs
-        inside the minimap box (the mini quest marker) are excluded.
-
-        The diamond is drawn even when the quest lies on ANOTHER floor (faded), so
-        clicking it + 前往 is inherently cross-floor capable.
-
-        Returns ``{"found": bool, "x": int, "y": int, "area": int}``.
+        Each candidate is ``{"x", "y", "area", "dist"}``.  Blobs inside the
+        minimap box and the right-side submap list panel are excluded so the mini
+        quest marker and the panel's gold UI never win this race.
         """
-        out: dict[str, Any] = {"found": False, "x": -1, "y": -1, "area": 0}
         x1, y1, x2, y2 = self.box(180, 130, 1860, 1225)
         if x2 - x1 < 40 or y2 - y1 < 40:
-            return out
+            return []
         rgb = np.array(im.crop((x1, y1, x2, y2)).convert("RGB"))
         hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
         h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
@@ -1494,10 +1496,16 @@ class TeleportRunner:
             mask[max(0, my1 - m - y1):max(0, my2 + m - y1), max(0, mx1 - m - x1):max(0, mx2 + m - x1)] = 0
         except Exception:
             pass
+        # Exclude the right-side submap list panel (its gold chevrons/diamond
+        # icons are UI, not the map quest marker).
+        panel_x = self.px(self.SUBMAP_PANEL_LEFT_REF)
+        pl = panel_x - x1
+        if 0 < pl < mask.shape[1]:
+            mask[:, pl:] = 0
         num, labels, stats, cents = cv2.connectedComponentsWithStats(mask, connectivity=8)
         min_area = max(24, int(80 * self.sx * self.sy))
         max_side = int(60 * self.sx) + 8
-        best = None
+        cands: list[dict[str, Any]] = []
         for i in range(1, num):
             area = int(stats[i, cv2.CC_STAT_AREA])
             bw = int(stats[i, cv2.CC_STAT_WIDTH])
@@ -1509,13 +1517,33 @@ class TeleportRunner:
             cx = x1 + int(round(cents[i][0]))
             cy = y1 + int(round(cents[i][1]))
             dist = math.hypot(cx - player_xy[0], cy - player_xy[1]) if player_xy else float(area)
-            # Nearest to the player wins (largest as tie-break / no-player fallback).
-            score = (-dist, area)
-            if best is None or score > best[0]:
-                best = (score, cx, cy, area)
-        if best is None:
+            cands.append({"x": cx, "y": cy, "area": area, "dist": dist})
+        # Nearest to the player wins (largest area as tie-break / no-player fallback).
+        cands.sort(key=lambda c: (c["dist"], -c["area"]))
+        return cands
+
+    def find_gold_quest_diamond(
+        self,
+        im: Image.Image,
+        player_xy: tuple[float, float] | None = None,
+    ) -> dict[str, Any]:
+        """Find the golden quest-tracking diamond on the big map canvas.
+
+        HSV gate (measured on 悬锋城 2026-12-31): H 15-45, S>=85, V>=160; among the
+        surviving blobs we take the one nearest to the blue player arrow.  Blobs
+        inside the minimap box and the right-side submap list panel are excluded.
+
+        The diamond is drawn even when the quest lies on ANOTHER floor (faded), so
+        clicking it + 前往 is inherently cross-floor capable.
+
+        Returns ``{"found": bool, "x": int, "y": int, "area": int}``.
+        """
+        out: dict[str, Any] = {"found": False, "x": -1, "y": -1, "area": 0}
+        cands = self._find_gold_quest_candidates(im, player_xy)
+        if not cands:
             return out
-        out.update(found=True, x=best[1], y=best[2], area=best[3])
+        c = cands[0]
+        out.update(found=True, x=c["x"], y=c["y"], area=c["area"])
         return out
 
     #: 「是否传送至附近？」confirm dialog ROI at 2560x1440 reference scale
@@ -1554,6 +1582,10 @@ class TeleportRunner:
           前往 (1177,646) + 停止追踪 (1027,647) -> click 前往 -> ≤3s
           是否传送至附近？ dialog -> click 确认 (792,448) -> landing ≤8s.
 
+        If a clicked candidate opens a non-quest panel (PANEL_NOT_QUEST /
+        PANEL_NO_GOTO_BUTTON / PANEL_IS_ANCHOR_NOT_QUEST), the panel is closed with
+        B and the next nearest gold candidate is tried (≤3 total).
+
         Never silently succeeds: every failure carries an explicit ``reason``.
         Returns ``{"ok", "quest_xy", "target_floor", "confirmed", "landing", "reason"}``.
         """
@@ -1573,19 +1605,29 @@ class TeleportRunner:
         bgr = self.grab_bgr()
         player = self.detect_player_marker(bgr)
         res["player_xy"] = list(player) if player else None
-        dia = self.find_gold_quest_diamond(self.grab_pil(), player_xy=player)
-        if not dia.get("found"):
+        cands = self._find_gold_quest_candidates(self.grab_pil(), player_xy=player)
+        if not cands:
             res["reason"] = "NO_GOLD_QUEST_DIAMOND"
             return res
-        res["quest_xy"] = [dia["x"], dia["y"]]
-        self.log(f"Gold quest diamond at ({dia['x']}, {dia['y']}) area={dia['area']}; clicking it")
-        self.click(dia["x"], dia["y"], post_ms=550)
 
-        panel = self.read_right_panel(self.grab_pil())
-        res["panel_titles"] = panel.get("titles") or []
-        res["target_floor"] = parse_floor_from_texts(res["panel_titles"])
-        goto = panel.get("goto_btn")
-        if goto is None:
+        # Click candidates nearest-first (≤3).  A gold candidate can be a wrong
+        # panel (a submap-list chevron, a challenge icon, ...); on a non-quest
+        # panel press B to close it and try the next candidate before failing.
+        goto = None
+        panel = None
+        for idx, cand in enumerate(cands[:3]):
+            res["quest_xy"] = [cand["x"], cand["y"]]
+            self.log(
+                f"Gold quest diamond candidate #{idx + 1} at ({cand['x']}, {cand['y']}) "
+                f"area={cand['area']}; clicking it"
+            )
+            self.click(cand["x"], cand["y"], post_ms=550)
+            panel = self.read_right_panel(self.grab_pil())
+            res["panel_titles"] = panel.get("titles") or []
+            res["target_floor"] = parse_floor_from_texts(res["panel_titles"])
+            goto = panel.get("goto_btn")
+            if goto is not None:
+                break
             # Distinguish wrong-panel flavours for easier RCA.
             if panel.get("stop_btn") is not None:
                 res["reason"] = "PANEL_NO_GOTO_BUTTON"
@@ -1593,6 +1635,11 @@ class TeleportRunner:
                 res["reason"] = "PANEL_IS_ANCHOR_NOT_QUEST"
             else:
                 res["reason"] = "PANEL_NOT_QUEST"
+            self.log(f"Wrong panel ({res['reason']}); pressing B to close and trying the next candidate")
+            self.key("esc", hold_ms=80, post_ms=450)
+
+        if goto is None:
+            # All candidates opened a non-quest panel; res["reason"] holds the last flavour.
             return res
 
         self.log(f"Clicking 前往 at ({goto['cx']}, {goto['cy']}) (score={panel.get('goto_score')})")
@@ -1631,6 +1678,8 @@ class TeleportRunner:
         hsv = cv2.cvtColor(canvas, cv2.COLOR_BGR2HSV)
         h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
         # The player arrow is a saturated blue/cyan glyph (H ~ 95-115 in OpenCV).
+        # The realm-anchor (界域锚点) icon shares this hue band but is a HOLLOW
+        # ring whose centre collapses to near-white, so it must be rejected below.
         mask = ((h >= 88) & (h <= 122) & (s >= 90) & (v >= 120)).astype(np.uint8)
         num, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
         best = None
@@ -1642,9 +1691,26 @@ class TeleportRunner:
                 continue
             if bw > 60 or bh > 60:
                 continue
+            # Solid vs hollow: the player arrow's centre is saturated blue, while
+            # the anchor ring's centre stays white.  Sample the central ~50% of
+            # the bounding box and reject a low median saturation (measured
+            # 2026-12-31: arrow ~203-211, anchor ~85-141).
+            bx = int(stats[i, cv2.CC_STAT_LEFT])
+            by = int(stats[i, cv2.CC_STAT_TOP])
+            cw = max(2, int(bw * 0.5))
+            ch = max(2, int(bh * 0.5))
+            cx0 = max(0, bx + (bw - cw) // 2)
+            cy0 = max(0, by + (bh - ch) // 2)
+            cx1 = min(mask.shape[1], cx0 + cw)
+            cy1 = min(mask.shape[0], cy0 + ch)
+            core = s[cy0:cy1, cx0:cx1]
+            if core.size == 0:
+                continue
+            if float(np.median(core)) < 175:
+                continue
             cx = x1 + int(round(centroids[i][0]))
             cy = y1 + int(round(centroids[i][1]))
-            # Prefer the most compact blob.
+            # Prefer the most compact solid blob.
             score = area - 2 * (bw + bh)
             if best is None or score > best[0]:
                 best = (score, cx, cy)

@@ -41,6 +41,14 @@ def _make_canvas():
     return np.full((720, 1280, 3), 235, dtype=np.uint8), Image
 
 
+def _hsv_bgr(h, s, v):
+    """Convert an OpenCV HSV triple to a BGR colour tuple (for synthetic frames)."""
+    import cv2
+    import numpy as np
+
+    return tuple(int(x) for x in cv2.cvtColor(np.uint8([[[h, s, v]]]), cv2.COLOR_HSV2BGR)[0][0])
+
+
 class TestParseFloorFromTexts(unittest.TestCase):
     def test_plain_and_basement_floors(self):
         self.assertEqual(tp.parse_floor_from_texts(["1层"]), "1层")
@@ -143,6 +151,110 @@ class TestFindGoldQuestDiamond(unittest.TestCase):
         self.assertEqual(dia["reason"] if "reason" in dia else dia["x"], -1)
 
 
+class TestPlayerMarkerSolidity(unittest.TestCase):
+    """detect_player_marker must pick the solid arrow, not the hollow anchor ring.
+
+    Regression for the f1.jpg mis-detection: the 界域锚点 icon shares the blue/cyan
+    hue band but is a hollow ring with a near-white centre, so the old compactness
+    score (`area - 2*(bw+bh)`) preferred it over the smaller solid player arrow.
+    """
+
+    def test_solid_arrow_beats_hollow_anchor(self):
+        import cv2
+        import numpy as np
+
+        canvas = np.full((720, 1280, 3), 235, dtype=np.uint8)
+        # Large hollow anchor ring (big, compact -> would win the OLD score).
+        cv2.circle(canvas, (200, 500), 13, _hsv_bgr(100, 140, 220), 4)
+        # Smaller solid player arrow (saturated solid fill).
+        cv2.circle(canvas, (400, 300), 6, _hsv_bgr(95, 230, 240), -1)
+
+        runner = tp.TeleportRunner(offline_bgr=canvas)
+        player = runner.detect_player_marker(canvas)
+        self.assertIsNotNone(player)
+        self.assertLess(abs(player[0] - 400), 8)
+        self.assertLess(abs(player[1] - 300), 8)
+
+
+class TestGoldDiamondPanelExclusion(unittest.TestCase):
+    """find_gold_quest_diamond must ignore gold blobs in the right submap-list panel."""
+
+    def test_panel_chevron_never_beats_map_diamond(self):
+        import cv2
+        import numpy as np
+
+        canvas = np.full((720, 1280, 3), 235, dtype=np.uint8)
+        gold = _hsv_bgr(25, 200, 220)
+        # True map diamond (far from player).
+        cv2.circle(canvas, (200, 200), 8, gold, -1)
+        # Gold row-indicator chevron inside the right panel (near the player).
+        cv2.circle(canvas, (890, 400), 8, gold, -1)
+
+        runner = tp.TeleportRunner(offline_bgr=canvas)
+        dia = runner.find_gold_quest_diamond(runner.grab_pil(), player_xy=(800, 400))
+        self.assertTrue(dia["found"])
+        self.assertLess(abs(dia["x"] - 200), 10)
+        self.assertLess(abs(dia["y"] - 200), 10)
+
+
+class TestQuestGotoRetry(unittest.TestCase):
+    """teleport_via_quest_goto retries the next gold candidate on a wrong panel."""
+
+    def _runner(self):
+        import numpy as np
+
+        return tp.TeleportRunner(offline_bgr=np.full((720, 1280, 3), 235, dtype=np.uint8))
+
+    def test_retries_next_candidate_after_wrong_panel(self):
+        cands = [
+            {"x": 890, "y": 450, "area": 130, "dist": 90.0},
+            {"x": 500, "y": 300, "area": 150, "dist": 150.0},
+        ]
+        panels = iter([
+            {"titles": ["纷争荒墟"], "goto_btn": None, "stop_btn": None, "teleport_btn": None},
+            {
+                "titles": ["荒墟啊，可曾记旧日荣光"],
+                "goto_btn": {"cx": 1177, "cy": 646},
+                "goto_score": 0.9,
+                "stop_btn": {"cx": 1027, "cy": 647},
+                "teleport_btn": None,
+            },
+        ])
+        runner = self._runner()
+        with mock.patch.object(runner, "ensure_map_open", return_value={"submap_guess": ""}), \
+             mock.patch.object(runner, "detect_player_marker", return_value=(100.0, 100.0)), \
+             mock.patch.object(runner, "_find_gold_quest_candidates", return_value=cands), \
+             mock.patch.object(runner, "click") as click, \
+             mock.patch.object(runner, "key") as key, \
+             mock.patch.object(runner, "read_right_panel", side_effect=lambda im: next(panels)), \
+             mock.patch.object(runner, "_find_confirm_dialog", return_value=None), \
+             mock.patch.object(runner, "wait_for_overworld_landing", return_value={"landed": True}):
+            res = runner.teleport_via_quest_goto(timeout_s=30.0)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["quest_xy"], [500, 300])
+        # candidate 1 + candidate 2 + the 前往 button = 3 clicks.
+        self.assertEqual(click.call_count, 3)
+        key.assert_called_once_with("esc", hold_ms=80, post_ms=450)
+
+    def test_all_candidates_wrong_returns_failure(self):
+        cands = [{"x": 890, "y": 450, "area": 130, "dist": 90.0}] * 3
+        runner = self._runner()
+        with mock.patch.object(runner, "ensure_map_open", return_value={"submap_guess": ""}), \
+             mock.patch.object(runner, "detect_player_marker", return_value=(100.0, 100.0)), \
+             mock.patch.object(runner, "_find_gold_quest_candidates", return_value=cands), \
+             mock.patch.object(runner, "click"), \
+             mock.patch.object(runner, "key"), \
+             mock.patch.object(
+                 runner, "read_right_panel",
+                 return_value={"titles": [], "goto_btn": None, "stop_btn": None, "teleport_btn": None},
+             ):
+            res = runner.teleport_via_quest_goto(timeout_s=30.0)
+
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "PANEL_NOT_QUEST")
+
+
 @unittest.skipIf(CACHE_DIR is None, "real calibration screenshots not available")
 class TestQuestGotoRealFrames(unittest.TestCase):
     """Offline validation against the real 720p frames captured on 悬锋城."""
@@ -192,6 +304,31 @@ class TestQuestGotoRealFrames(unittest.TestCase):
         self.assertEqual(btn["text"], "确认")
         self.assertLess(abs(btn["cx"] - 791), 9)
         self.assertLess(abs(btn["cy"] - 447), 9)
+
+    def test_f1_player_arrow_not_anchor_icon(self):
+        # f1.jpg regression: the 界域锚点 icon (~324,586) must NOT beat the arrow.
+        import cv2
+
+        bgr = cv2.imread(str(CACHE_DIR / "f1.jpg"))
+        runner = tp.TeleportRunner(offline_bgr=bgr)
+        player = runner.detect_player_marker(bgr)
+        self.assertIsNotNone(player)
+        self.assertLess(abs(player[0] - 475), 10)
+        self.assertLess(abs(player[1] - 353), 15)
+
+    def test_f1_diamond_not_panel_chevron(self):
+        # f1.jpg regression: the right-panel chevron (~897,452) must NOT win over
+        # the true map quest diamond (~780,140).
+        import cv2
+
+        bgr = cv2.imread(str(CACHE_DIR / "f1.jpg"))
+        runner = tp.TeleportRunner(offline_bgr=bgr)
+        im = runner.grab_pil()
+        player = runner.detect_player_marker(bgr)
+        dia = runner.find_gold_quest_diamond(im, player_xy=player)
+        self.assertTrue(dia["found"])
+        self.assertLess(abs(dia["x"] - 780), 10)
+        self.assertLess(abs(dia["y"] - 140), 10)
 
 
 class TestCrossFloorCheck(unittest.TestCase):
