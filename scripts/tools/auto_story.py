@@ -70,6 +70,9 @@ EDGE_CLAMP_MOVED_PX = 2.5
 EDGE_CLAMP_ALIGNED_TOL_DEG = 20.0
 # Consecutive interact prompts that do not resolve -> treat as "blocked by geometry"
 MAX_INTERACT_STREAK = 3
+# D: run the cross-floor check every N nav slices (opens the big map, compares
+# the player's floor with the quest target floor).
+CROSS_FLOOR_CHECK_ROUNDS = 20
 # Camera bearing tolerance (deg) considered "aligned" after a closed-loop turn
 STEER_TOL_DEG = 8.0
 # How far (normalized minimap px) a clamped quest marker may be snapped onto the
@@ -451,6 +454,23 @@ def _turn_step(and_b, delta_deg: float, cal: dict[str, Any], steer_mode: str = "
     return turn.ms
 
 
+def _read_stable_camera(and_b, tries: int = 3, tol_deg: float = 15.0) -> tuple[float, float]:
+    """Read the minimap camera cone until 2 consecutive frames agree within `tol_deg`.
+
+    A single-frame read can jump when the cone is occluded (v47: 182→31→184 while
+    turning), which made closed-loop steering circle forever.  Returns
+    ``(camera_deg, snr)``; ``(-1.0, 0.0)`` when no stable pair is found.
+    """
+
+    def _once() -> tuple[float, float]:
+        return obs_mod.detect_minimap_camera(and_b.capture_pil_image())
+
+    try:
+        return obs_mod.stable_minimap_camera(_once, tries=tries, tol_deg=tol_deg)
+    except Exception:
+        return -1.0, 0.0
+
+
 def _steer_closed_loop(
     and_b,
     target_deg: float,
@@ -479,13 +499,16 @@ def _steer_closed_loop(
             # Right stick has no camera lag on PC: one push is enough.
             break
         time.sleep(0.25)
-        try:
-            im = and_b.capture_pil_image()
-            cur = obs_mod.detect_minimap_camera(im)[0]
-            if cur < 0:
+        cam_read = _read_stable_camera(and_b)
+        if cam_read[0] >= 0:
+            cur = cam_read[0]
+        else:
+            # Camera cone unreadable (occluded): fall back to the player chevron.
+            try:
+                im = and_b.capture_pil_image()
                 cur = obs_mod.detect_minimap_heading(im)[0]
-        except Exception:
-            break
+            except Exception:
+                break
     return {"turn_ms": total_ms, "iters": iters, "final_cam": cur}
 
 
@@ -576,38 +599,152 @@ def _read_map_context(and_b) -> dict[str, Any]:
     return out
 
 
-def _recover_via_anchor(and_b, state: str, step_num: int) -> dict[str, Any]:
-    """Stuck recovery: teleport back to the nearest realm anchor, then re-plan.
+def _recover_via_quest_goto(and_b, state: str, step_num: int) -> dict[str, Any]:
+    """Teleport to the tracked quest via the map gold diamond (前往 flow).
 
-    Rule (user, 2026-12-31): when stuck, teleport back to a realm anchor FIRST and
-    retry, instead of grinding against the wall or turning in place.
-
-    Never raises: a failed recovery is reported as ``{"ok": False, ...}`` so the
-    caller can count attempts and eventually escalate to `needs_attention`.
+    Cross-floor capable and independent of realm anchors: works on maps like
+    悬锋城 where white/cyan anchor diamonds don't exist (v47 `NO_ANCHOR_CANDIDATES`
+    root cause).  Never raises.
     """
-    result: dict[str, Any] = {"ok": False, "anchor": None, "reason": "UNKNOWN"}
+    result: dict[str, Any] = {"ok": False, "reason": "UNKNOWN", "strategy": "quest_goto"}
     try:
         import teleport as tp
 
-        res = tp.teleport_to_nearest_anchor(backend="android_scrcpy")
+        res = tp.teleport_via_quest_goto(backend="android_scrcpy")
+    except Exception as exc:
+        res = {"ok": False, "reason": f"QUEST_GOTO_EXC:{exc}"}
+    result["ok"] = bool(res.get("ok"))
+    result["reason"] = res.get("reason") or ("OK" if result["ok"] else "QUEST_GOTO_FAILED")
+    result["quest_xy"] = res.get("quest_xy")
+    result["target_floor"] = res.get("target_floor")
+    print(json.dumps({
+        "step": step_num,
+        "state": state,
+        "action": "RECOVER_TELEPORT" if result["ok"] else "RECOVER_FAILED",
+        "strategy": "quest_goto",
+        "quest_xy": result["quest_xy"],
+        "floor": result["target_floor"],
+        "reason": result["reason"],
+    }, ensure_ascii=False), flush=True)
+    return result
+
+
+def _check_cross_floor(and_b, step_num: int) -> dict[str, Any]:
+    """Open the big map and compare the player's floor with the quest target floor.
+
+    Detection only (no elevator / floor-button state machine): on mismatch the
+    caller runs the quest-goto teleport, which is inherently cross-floor capable.
+
+    Returns ``{"ok", "floor", "target_floor", "mismatch", "reason"}``;
+    ``target_floor`` is None when the quest panel shows no reliable floor token
+    (``target_floor: null``).  Never raises.
+    """
+    out: dict[str, Any] = {"ok": False, "floor": "", "target_floor": None, "mismatch": False, "reason": ""}
+    try:
+        import teleport as tp
+
+        with tp.TeleportRunner(backend="android_scrcpy") as runner:
+            runner.ensure_map_open()
+            im = runner.grab_pil()
+            out["floor"] = runner.detect_current_floor(im)
+            player = runner.detect_player_marker(runner.grab_bgr())
+            dia = runner.find_gold_quest_diamond(im, player_xy=player)
+            if not dia.get("found"):
+                out["reason"] = "NO_GOLD_QUEST_DIAMOND"
+            else:
+                runner.click(dia["x"], dia["y"], post_ms=550)
+                panel = runner.read_right_panel(runner.grab_pil())
+                texts = list(panel.get("titles") or []) + list(panel.get("btn_texts") or [])
+                out["target_floor"] = tp.parse_floor_from_texts(texts)
+                out["ok"] = bool(out["floor"])
+                out["mismatch"] = tp.floors_differ(out["floor"], out["target_floor"])
+            if not out["mismatch"]:
+                # Nothing to fix: close the map again (esc == gamepad B here).
+                runner.key("esc", hold_ms=80, post_ms=600)
+    except Exception as exc:
+        out["reason"] = out["reason"] or f"EXC:{exc}"
+    return out
+
+
+def _recover_via_anchor(and_b, state: str, step_num: int) -> dict[str, Any]:
+    """Stuck recovery: quest-goto teleport FIRST, then nearest realm anchor.
+
+    Strategy chain (v48):
+      1. ``teleport_via_quest_goto`` — map gold diamond → 前往 → 确认（cross-floor
+         capable，大地图无界域锚点也能用）.
+      2. ``teleport_to_nearest_anchor`` — historical white/cyan-diamond escape hatch.
+
+    Rule (user, 2026-12-31): when stuck, teleport FIRST and retry, instead of
+    grinding against the wall or turning in place.
+
+    Never raises: a failed recovery is reported as ``{"ok": False, "attempts":
+    [...]}`` so the caller can count attempts and eventually escalate.
+    """
+    result: dict[str, Any] = {
+        "ok": False,
+        "anchor": None,
+        "reason": "UNKNOWN",
+        "strategy": None,
+        "attempts": [],
+    }
+    try:
+        import teleport as tp
     except Exception as exc:
         result["reason"] = f"RECOVER_EXC:{exc}"
         print(json.dumps({"step": step_num, "state": state, "action": "RECOVER_FAILED", "reason": result["reason"]}, ensure_ascii=False), flush=True)
         return result
 
-    result["ok"] = bool(res.get("ok"))
+    # --- Step 1: quest-goto (cross-floor capable, quest-accurate) ---
+    try:
+        qres = tp.teleport_via_quest_goto(backend="android_scrcpy")
+    except Exception as exc:
+        qres = {"ok": False, "reason": f"QUEST_GOTO_EXC:{exc}"}
+    q_attempt = {"strategy": "quest_goto", "ok": bool(qres.get("ok")), "reason": qres.get("reason") or ""}
+    result["attempts"].append(q_attempt)
+    if q_attempt["ok"]:
+        result.update(
+            ok=True,
+            strategy="quest_goto",
+            quest_xy=qres.get("quest_xy"),
+            target_floor=qres.get("target_floor"),
+            floor=qres.get("target_floor"),
+            reason="OK",
+        )
+        print(json.dumps({
+            "step": step_num,
+            "state": state,
+            "action": "RECOVER_TELEPORT",
+            "strategy": "quest_goto",
+            "quest_xy": result["quest_xy"],
+            "floor": result["floor"],
+            "reason": "OK",
+        }, ensure_ascii=False), flush=True)
+        return result
+
+    # --- Step 2: nearest realm anchor (historical path) ---
+    try:
+        res = tp.teleport_to_nearest_anchor(backend="android_scrcpy")
+    except Exception as exc:
+        res = {"ok": False, "reason": f"RECOVER_EXC:{exc}"}
+    a_attempt = {"strategy": "anchor", "ok": bool(res.get("ok")), "reason": res.get("reason") or ""}
+    result["attempts"].append(a_attempt)
+    result["ok"] = a_attempt["ok"]
     result["anchor"] = res.get("anchor")
-    result["reason"] = res.get("reason") or ("OK" if result["ok"] else "RECOVER_FAILED")
     result["floor"] = res.get("floor")
     result["submap"] = res.get("submap")
+    result["strategy"] = "anchor" if a_attempt["ok"] else None
+    result["reason"] = res.get("reason") or ("OK" if result["ok"] else "RECOVER_FAILED")
     print(json.dumps({
         "step": step_num,
         "state": state,
         "action": "RECOVER_TELEPORT" if result["ok"] else "RECOVER_FAILED",
+        "strategy": result["strategy"],
         "anchor": result["anchor"],
         "floor": result["floor"],
         "submap": result.get("submap"),
+        "quest_goto_reason": q_attempt["reason"],
         "reason": result["reason"],
+        "attempts": result["attempts"],
     }, ensure_ascii=False), flush=True)
     return result
 
@@ -688,11 +825,61 @@ def run_auto_story(
     last_marker_aligned = False
     marker_probe_streak = 0
     recovery_attempts = 0
+    fused = False  # B: armed after a failed recovery — no key presses afterwards
+    nav_rounds = 0  # nav slices since start; drives the cross-floor check cadence
     interact_streak = 0
     current_floor = ""
     current_submap = ""
     plan_cache: dict[str, Any] | None = None
     plan_cache_marker: tuple[float, float] | None = None
+
+    def _note_recovery_failure() -> bool:
+        """Record one failed recovery and arm the post-fuse key guard.
+
+        Returns True when the retry cap is hit (caller must stop).
+        """
+        nonlocal recovery_attempts, fused, stop_reason
+        recovery_attempts += 1
+        fused = True  # B: from now on the main loop must not press any key
+        if stop_reason == "MAX_TIME":
+            stop_reason = "RECOVER_FAILED"  # provisional until cap / guard break
+        return recovery_attempts >= max_recovery_attempts
+
+    def _note_recovery_success() -> None:
+        nonlocal recovery_attempts, fused, stop_reason
+        recovery_attempts = 0
+        fused = False
+        if stop_reason == "RECOVER_FAILED":
+            stop_reason = "MAX_TIME"
+
+    def _reset_nav_trackers() -> None:
+        nonlocal stuck_streak, best_dist_px, no_progress_rounds, steer_streak, plan_cache, plan_cache_marker
+        stuck_streak = 0
+        best_dist_px = None
+        no_progress_rounds = 0
+        steer_streak = 0
+        plan_cache = None
+        plan_cache_marker = None
+        _reset_marker_tracking()
+
+    def _resync_after_teleport() -> None:
+        """After a successful teleport: re-read floor/submap and re-probe steering."""
+        nonlocal current_floor, current_submap, resolved_mode
+        ctx = _read_map_context(and_b)
+        if ctx.get("floor"):
+            current_floor = ctx["floor"]
+        if ctx.get("submap"):
+            current_submap = ctx["submap"]
+        resolved_mode = _reprobe_steer_mode(and_b, cal, resolved_mode)
+
+    def _reset_motion_reference() -> None:
+        """Reset the motion baseline — e.g. after the big map was opened and closed."""
+        try:
+            im_now = and_b.capture_pil_image()
+            _, iou_now = obs_mod.detect_minimap_heading(im_now)
+            obs_mod.compute_minimap_motion(im_now, iou_now, reset=True)
+        except Exception:
+            pass
 
     def _reset_marker_tracking() -> None:
         nonlocal no_marker_streak, marker_probe_streak
@@ -747,6 +934,20 @@ def run_auto_story(
 
             if state == "UI_OR_DIALOGUE":
                 steer_streak = 0
+                if fused:
+                    # B (post-fuse key guard): after a failed recovery the "UI"
+                    # frame is almost always the big map still open — PRESS_A there
+                    # spins on the map (v47 steps 34-37). Stop immediately, touch
+                    # nothing; handing over to needs_attention is the operator's job.
+                    print(json.dumps({
+                        "step": step_num,
+                        "state": state,
+                        "action": "POST_FUSE_KEY_GUARD",
+                        "stop_reason": stop_reason,
+                    }, ensure_ascii=False), flush=True)
+                    last_im = im
+                    last_state = state
+                    break
                 and_b.pad_reset()
                 # Detect frozen non-open-world screens (menus where A does nothing, e.g. character/team page)
                 gray = np.asarray(im.convert("L").resize((64, 36)), dtype=np.int16) if np is not None else None
@@ -803,16 +1004,10 @@ def run_auto_story(
                         interact_streak = 0
                         rec = _recover_via_anchor(and_b, state, step_num)
                         if rec.get("ok"):
-                            recovery_attempts = 0
-                            stuck_streak = 0
-                            best_dist_px = None
-                            no_progress_rounds = 0
-                            plan_cache = None
-                            plan_cache_marker = None
-                            _reset_marker_tracking()
+                            _note_recovery_success()
+                            _reset_nav_trackers()
                             continue
-                        recovery_attempts += 1
-                        if recovery_attempts >= max_recovery_attempts:
+                        if _note_recovery_failure():
                             stop_reason = "INTERACT_BLOCKED"
                             last_im = im
                             last_state = state
@@ -877,6 +1072,41 @@ def run_auto_story(
             use_cam = info["camera_deg"] >= 0 and info.get("camera_snr", 0.0) >= 4.0
             cam = info["camera_deg"] if use_cam else info["heading_deg"]
             src = "cam" if use_cam else "hdg"
+
+            # D: cross-floor awareness — every ~20 nav rounds, compare the player's
+            # floor with the quest target floor; quest-goto-teleport on mismatch.
+            nav_rounds += 1
+            if nav_rounds % CROSS_FLOOR_CHECK_ROUNDS == 0 and not fused:
+                cf = _check_cross_floor(and_b, step_num)
+                if cf.get("floor"):
+                    current_floor = cf["floor"]
+                print(json.dumps({
+                    "step": step_num,
+                    "state": state,
+                    "action": "CROSS_FLOOR_CHECK",
+                    "floor": cf.get("floor") or "",
+                    "target_floor": cf.get("target_floor"),
+                    "mismatch": bool(cf.get("mismatch")),
+                    "reason": cf.get("reason") or "",
+                }, ensure_ascii=False), flush=True)
+                if cf.get("mismatch"):
+                    rec = _recover_via_quest_goto(and_b, state, step_num)
+                    if rec.get("ok"):
+                        _note_recovery_success()
+                        _reset_nav_trackers()
+                        last_state = state
+                        _resync_after_teleport()
+                        continue
+                    if _note_recovery_failure():
+                        stop_reason = "CROSS_FLOOR_TELEPORT_FAILED"
+                        last_im = im
+                        last_state = state
+                        break
+                    # Below cap: keep navigating; the fused UI guard will stop us
+                    # if the failed flow left the map open.
+                else:
+                    # Reference frame may now be a map screenshot: reset baseline.
+                    _reset_motion_reference()
 
             # Plan a walkable route on the minimap instead of dashing straight at the
             # marker.  Complex maps (Amphoreus multi-floor interiors) need the detour.
@@ -964,31 +1194,19 @@ def run_auto_story(
                 and_b.pad_stick(side, -l_mag // 2, 0, 0, 750)
                 print(json.dumps({"step": step_num, "state": state, "action": "UNSTICK", "streak": stuck_streak, "moved_px": moved_px}), flush=True)
                 if stuck_streak >= max_stall_rounds:
-                    # Stuck: teleport back to a realm anchor and retry from there
+                    # Stuck: quest-goto / anchor teleport FIRST, retry from there
                     # instead of stopping the whole run.
                     rec = _recover_via_anchor(and_b, state, step_num)
                     if rec.get("ok"):
-                        recovery_attempts = 0
-                        stuck_streak = 0
-                        best_dist_px = None
-                        no_progress_rounds = 0
-                        steer_streak = 0
-                        _reset_marker_tracking()
-                        plan_cache = None
-                        plan_cache_marker = None
+                        _note_recovery_success()
+                        _reset_nav_trackers()
                         last_im = im_after
                         last_state = state
                         # Teleporting can change the floor / scene: re-read the map
                         # context and re-probe the steering mode.
-                        ctx = _read_map_context(and_b)
-                        if ctx.get("floor"):
-                            current_floor = ctx["floor"]
-                        if ctx.get("submap"):
-                            current_submap = ctx["submap"]
-                        resolved_mode = _reprobe_steer_mode(and_b, cal, resolved_mode)
+                        _resync_after_teleport()
                         continue
-                    recovery_attempts += 1
-                    if recovery_attempts >= max_recovery_attempts:
+                    if _note_recovery_failure():
                         stop_reason = "RECOVERY_EXHAUSTED"
                         last_im = im_after
                         break
@@ -1024,24 +1242,15 @@ def run_auto_story(
                         # No progress against the wall: recover via teleport, then retry.
                         rec = _recover_via_anchor(and_b, state, step_num)
                         if rec.get("ok"):
-                            recovery_attempts = 0
-                            no_progress_rounds = 0
-                            best_dist_px = None
-                            steer_streak = 0
-                            _reset_marker_tracking()
-                            plan_cache = None
-                            plan_cache_marker = None
+                            _note_recovery_success()
+                            _reset_nav_trackers()
                             last_im = im_after
                             last_state = state
-                            ctx = _read_map_context(and_b)
-                            if ctx.get("floor"):
-                                current_floor = ctx["floor"]
-                            if ctx.get("submap"):
-                                current_submap = ctx["submap"]
-                            resolved_mode = _reprobe_steer_mode(and_b, cal, resolved_mode)
+                            # Teleporting can change the floor / scene: re-read the
+                            # map context and re-probe the steering mode.
+                            _resync_after_teleport()
                             continue
-                        recovery_attempts += 1
-                        if recovery_attempts >= max_recovery_attempts:
+                        if _note_recovery_failure():
                             stop_reason = "NO_PROGRESS_WALL_LOOP"
                             last_im = im_after
                             last_state = state

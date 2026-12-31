@@ -342,6 +342,61 @@ def cache_key(planet: str | None, submap: str | None, anchor: str) -> str:
     return f"{norm_text(planet or '')}|{norm_text(submap or '')}|{norm_text(anchor)}"
 
 
+_CN_FLOOR_NUM = {
+    "一": "1", "二": "2", "两": "2", "三": "3", "四": "4",
+    "五": "5", "六": "6", "七": "7", "八": "8", "九": "9", "十": "10",
+}
+_FLOOR_RE = re.compile(r"(B\s*\d+|-\s*\d+|[一二三四五六七八九十]+|\d+)\s*层")
+
+
+def parse_floor_from_texts(texts: list[str] | None) -> str | None:
+    """Parse a canonical floor label (``"2层"`` / ``"-1层"``) from OCR texts.
+
+    Returns ``None`` when no reliable floor token is present (``target_floor: null``).
+
+    Ambiguity guard: location titles concatenate name and floor with a dash
+    (``纷争荒墟-1层`` = floor 1), while basement floors use a bare dash/``B``
+    (``-1层``).  A dash is only trusted as the basement marker when the character
+    in front of it is NOT CJK — otherwise it is a name separator.
+    """
+    for t in texts or []:
+        if not t:
+            continue
+        for m in _FLOOR_RE.finditer(t):
+            tok = re.sub(r"\s+", "", m.group(1))
+            basement = False
+            if tok.startswith("B"):
+                basement = True
+                tok = tok[1:]
+            elif tok.startswith("-"):
+                dash_idx = m.start(1)
+                prev = t[dash_idx - 1] if dash_idx > 0 else ""
+                if not ("\u4e00" <= prev <= "\u9fff"):
+                    basement = True
+                # else: name separator (纷争荒墟-1层) — drop the dash either way.
+                tok = tok[1:]
+            elif t[: m.start(1)].endswith("-"):
+                dash_idx = m.start(1) - 1
+                prev = t[dash_idx - 1] if dash_idx > 0 else ""
+                if not ("\u4e00" <= prev <= "\u9fff"):
+                    basement = True
+            tok = _CN_FLOOR_NUM.get(tok, tok)
+            if not tok.isdigit():
+                continue
+            return ("-" if basement else "") + f"{int(tok)}层"
+    return None
+
+
+def floors_differ(a: str | None, b: str | None) -> bool:
+    """True only when BOTH floors parsed and their canonical labels differ."""
+    if not a or not b:
+        return False
+    na, nb = parse_floor_from_texts([a]), parse_floor_from_texts([b])
+    if na is None or nb is None:
+        return False
+    return na != nb
+
+
 class TeleportRunner:
     """Universal OCR + visual-anchor verified map teleporter.
 
@@ -1036,6 +1091,8 @@ class TeleportRunner:
         btn_items = self.ocr_region(im, self.box(1860, 1180, 2530, 1410), scale=1.0, min_conf=0.30)
 
         tp_btn, tp_sc = self.find_best_ocr(btn_items, ["传送"], threshold=0.72)
+        goto_btn, goto_sc = self.find_best_ocr(btn_items, ["前往"], threshold=0.72)
+        stop_btn, stop_sc = self.find_best_ocr(btn_items, ["停止追踪"], threshold=0.72)
         title_texts = [x["text"] for x in title_items]
         is_anchor_type = any("界域锚点" in t or "锚点" in t for t in title_texts)
         return {
@@ -1044,6 +1101,11 @@ class TeleportRunner:
             "teleport_btn": tp_btn,
             "teleport_score": tp_sc,
             "btn_texts": [x["text"] for x in btn_items],
+            # Quest-tracking panel buttons (quest-goto teleport flow, v48):
+            "goto_btn": goto_btn,
+            "goto_score": goto_sc,
+            "stop_btn": stop_btn,
+            "stop_score": stop_sc,
         }
 
     def click_and_inspect_candidate(
@@ -1401,6 +1463,162 @@ class TeleportRunner:
             result["reason"] = "LANDING_NOT_CONFIRMED"
         return result
 
+    def find_gold_quest_diamond(
+        self,
+        im: Image.Image,
+        player_xy: tuple[float, float] | None = None,
+    ) -> dict[str, Any]:
+        """Find the golden quest-tracking diamond on the big map canvas.
+
+        HSV gate (measured on 悬锋城 2026-12-31): H 15-45, S>=85, V>=160; among the
+        surviving blobs we take the one nearest to the blue player arrow.  Blobs
+        inside the minimap box (the mini quest marker) are excluded.
+
+        The diamond is drawn even when the quest lies on ANOTHER floor (faded), so
+        clicking it + 前往 is inherently cross-floor capable.
+
+        Returns ``{"found": bool, "x": int, "y": int, "area": int}``.
+        """
+        out: dict[str, Any] = {"found": False, "x": -1, "y": -1, "area": 0}
+        x1, y1, x2, y2 = self.box(180, 130, 1860, 1225)
+        if x2 - x1 < 40 or y2 - y1 < 40:
+            return out
+        rgb = np.array(im.crop((x1, y1, x2, y2)).convert("RGB"))
+        hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+        h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        mask = ((h >= 15) & (h <= 45) & (s >= 85) & (v >= 160)).astype(np.uint8)
+        # Exclude the minimap area: its quest marker must never win this race.
+        try:
+            mx1, my1, mx2, my2 = obs_mod._scaled_roi(im, "minimap_box", (28, 42, 348, 362))
+            m = 10
+            mask[max(0, my1 - m - y1):max(0, my2 + m - y1), max(0, mx1 - m - x1):max(0, mx2 + m - x1)] = 0
+        except Exception:
+            pass
+        num, labels, stats, cents = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        min_area = max(24, int(80 * self.sx * self.sy))
+        max_side = int(60 * self.sx) + 8
+        best = None
+        for i in range(1, num):
+            area = int(stats[i, cv2.CC_STAT_AREA])
+            bw = int(stats[i, cv2.CC_STAT_WIDTH])
+            bh = int(stats[i, cv2.CC_STAT_HEIGHT])
+            if area < min_area or area > 4000:
+                continue
+            if bw > max_side or bh > max_side:
+                continue
+            cx = x1 + int(round(cents[i][0]))
+            cy = y1 + int(round(cents[i][1]))
+            dist = math.hypot(cx - player_xy[0], cy - player_xy[1]) if player_xy else float(area)
+            # Nearest to the player wins (largest as tie-break / no-player fallback).
+            score = (-dist, area)
+            if best is None or score > best[0]:
+                best = (score, cx, cy, area)
+        if best is None:
+            return out
+        out.update(found=True, x=best[1], y=best[2], area=best[3])
+        return out
+
+    #: 「是否传送至附近？」confirm dialog ROI at 2560x1440 reference scale
+    #: (measured on qiwang.jpg: dialog text (636,350), 确认 (792,448), 取消 (513,447) @720p).
+    CONFIRM_DIALOG_REF_BOX = (900, 600, 2120, 1060)
+    #: Fallback confirm-button coords (reference scale) when OCR misses the button row.
+    CONFIRM_BTN_REF = (1584, 896)
+
+    def _find_confirm_dialog(self, timeout_s: float = 3.0) -> dict[str, Any] | None:
+        """Wait ≤`timeout_s` for the 是否传送至附近？ dialog; return its confirm button.
+
+        Returns ``None`` when no dialog showed up (some quests teleport directly).
+        """
+        t0 = time.time()
+        dlg = self.box(*self.CONFIRM_DIALOG_REF_BOX)
+        while time.time() - t0 < timeout_s:
+            im = self.grab_pil()
+            items = self.ocr_region(im, dlg, scale=1.0)
+            hit, _sc = self.find_best_ocr(items, ["是否传送至附近"], threshold=0.70)
+            if hit is not None:
+                # The dialog's confirm button reads 确认 (some variants 传送); NEVER 取消.
+                btn, bsc = self.find_best_ocr(items, ["确认", "传送"], threshold=0.72)
+                if btn is not None:
+                    self.log(f"Confirm dialog found; clicking '{btn['text']}' (score={bsc}) at ({btn['cx']}, {btn['cy']})")
+                    return btn
+                self.log(f"Confirm dialog found but button OCR empty; using fallback ({self.CONFIRM_BTN_REF})")
+                return {"text": "确认(fallback)", "cx": self.px(self.CONFIRM_BTN_REF[0]), "cy": self.py(self.CONFIRM_BTN_REF[1]), "score": 0.0}
+            time.sleep(0.4)
+        return None
+
+    def teleport_via_quest_goto(self, timeout_s: float = 30.0) -> dict[str, Any]:
+        """Teleport to the tracked quest via the map gold diamond (前往 flow).
+
+        Verified flow (悬锋城 cross-floor, 2026-12-31, 720p coords):
+          open map -> HSV gold diamond nearest player -> click -> right panel shows
+          前往 (1177,646) + 停止追踪 (1027,647) -> click 前往 -> ≤3s
+          是否传送至附近？ dialog -> click 确认 (792,448) -> landing ≤8s.
+
+        Never silently succeeds: every failure carries an explicit ``reason``.
+        Returns ``{"ok", "quest_xy", "target_floor", "confirmed", "landing", "reason"}``.
+        """
+        t_start = time.time()
+        res: dict[str, Any] = {
+            "ok": False,
+            "quest_xy": None,
+            "target_floor": None,
+            "confirmed": False,
+            "reason": "UNKNOWN",
+        }
+        deadline = t_start + max(10.0, float(timeout_s))
+
+        hdr = self.ensure_map_open()
+        res["submap"] = hdr.get("submap_guess") or ""
+
+        bgr = self.grab_bgr()
+        player = self.detect_player_marker(bgr)
+        res["player_xy"] = list(player) if player else None
+        dia = self.find_gold_quest_diamond(self.grab_pil(), player_xy=player)
+        if not dia.get("found"):
+            res["reason"] = "NO_GOLD_QUEST_DIAMOND"
+            return res
+        res["quest_xy"] = [dia["x"], dia["y"]]
+        self.log(f"Gold quest diamond at ({dia['x']}, {dia['y']}) area={dia['area']}; clicking it")
+        self.click(dia["x"], dia["y"], post_ms=550)
+
+        panel = self.read_right_panel(self.grab_pil())
+        res["panel_titles"] = panel.get("titles") or []
+        res["target_floor"] = parse_floor_from_texts(res["panel_titles"])
+        goto = panel.get("goto_btn")
+        if goto is None:
+            # Distinguish wrong-panel flavours for easier RCA.
+            if panel.get("stop_btn") is not None:
+                res["reason"] = "PANEL_NO_GOTO_BUTTON"
+            elif panel.get("teleport_btn") is not None:
+                res["reason"] = "PANEL_IS_ANCHOR_NOT_QUEST"
+            else:
+                res["reason"] = "PANEL_NOT_QUEST"
+            return res
+
+        self.log(f"Clicking 前往 at ({goto['cx']}, {goto['cy']}) (score={panel.get('goto_score')})")
+        self.click(goto["cx"], goto["cy"], post_ms=650)
+
+        confirm = self._find_confirm_dialog(timeout_s=3.0)
+        if confirm is not None:
+            res["confirmed"] = True
+            self.click(confirm["cx"], confirm["cy"], post_ms=700)
+        else:
+            # No dialog: either the teleport fired directly or nothing happened;
+            # the landing check below decides.
+            self.log("No 是否传送至附近？ dialog within 3s; waiting for landing anyway")
+
+        landing = self.wait_for_overworld_landing(timeout_s=min(8.0, max(2.0, deadline - time.time())))
+        res["landing"] = landing
+        res["elapsed_s"] = round(time.time() - t_start, 2)
+        if landing.get("landed"):
+            res["ok"] = True
+            res["reason"] = "OK"
+        elif not res["confirmed"]:
+            res["reason"] = "CONFIRM_DIALOG_NOT_FOUND"
+        else:
+            res["reason"] = "LANDING_NOT_CONFIRMED"
+        return res
+
     def detect_player_marker(self, bgr: np.ndarray) -> tuple[float, float] | None:
         """Locate the blue player arrow on the big map, if visible.
 
@@ -1575,6 +1793,38 @@ def teleport_to_nearest_anchor(
         return {"ok": False, "anchor": None, "floor": floor or "", "reason": f"EXC:{exc}"}
 
 
+def teleport_via_quest_goto(
+    backend: str = "win32",
+    and_b=None,
+    timeout_s: float = 30.0,
+) -> dict[str, Any]:
+    """Programmatic entry point: teleport to the tracked quest via map 前往 flow.
+
+    Cross-floor capable: the gold diamond is clicked on whatever floor page the map
+    currently shows, and 前往 teleports to the quest's real location.
+
+    Args:
+        backend:  ``"win32"`` (default) or ``"android_scrcpy"``.
+        and_b:    injected ``backends.android_scrcpy`` module (optional, for tests).
+        timeout_s: overall budget; landing verification itself is capped at ≤8s.
+
+    Returns:
+        ``{"ok": bool, "quest_xy": [x, y]|None, "target_floor": str|None,
+          "confirmed": bool, "landing": {...}, "reason": str}``
+    """
+    try:
+        with TeleportRunner(backend=backend, io=make_backend(backend, and_b) if backend == "android_scrcpy" else None) as runner:
+            return runner.teleport_via_quest_goto(timeout_s=timeout_s)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "quest_xy": None,
+            "target_floor": None,
+            "confirmed": False,
+            "reason": f"EXC:{exc}",
+        }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Universal OCR + vision-verified map teleporter for HSR.")
     ap.add_argument("--planet", "-p", type=str, default=None, help="Target planet (e.g. 二相乐园, 匹诺康尼, 仙舟「罗浮」)")
@@ -1586,14 +1836,15 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=55.0, help="Max total search seconds before failing fast (default: 55)")
     ap.add_argument("--list-anchors", action="store_true", help="Scan & print visible Space Anchors on current map")
     ap.add_argument("--nearest-anchor", action="store_true", help="Teleport to the nearest realm anchor on the current map")
+    ap.add_argument("--quest-goto", action="store_true", help="Teleport to the tracked quest via map gold diamond 前往 flow")
     ap.add_argument("--backend", type=str, default="win32", choices=["win32", "android_scrcpy"],
                     help="Capture/input backend (default: win32)")
     ap.add_argument("--offline-image", type=str, default=None, help="Run offline anchor/header/floor detection on a screenshot (canary test)")
     ap.add_argument("--verbose", "-v", action="store_true", help="Print detailed progress logs to stderr")
     args = ap.parse_args()
 
-    if not args.list_anchors and not args.anchor and not args.offline_image and not args.nearest_anchor:
-        ap.error("Either --anchor, --list-anchors, --nearest-anchor, or --offline-image is required.")
+    if not args.list_anchors and not args.anchor and not args.offline_image and not args.nearest_anchor and not args.quest_goto:
+        ap.error("Either --anchor, --list-anchors, --nearest-anchor, --quest-goto, or --offline-image is required.")
 
     try:
         if args.offline_image:
@@ -1619,6 +1870,8 @@ def main() -> int:
                     "player_marker": runner.detect_player_marker(bgr),
                     "debug_overlay": dbg,
                 }
+        elif args.quest_goto:
+            res = teleport_via_quest_goto(backend=args.backend)
         elif args.nearest_anchor:
             res = teleport_to_nearest_anchor(backend=args.backend, floor=args.floor)
         else:

@@ -131,8 +131,9 @@ class TestLeftStickTurnMath(unittest.TestCase):
         fake_b = mock.MagicMock()
         fake_b.capture_pil_image.return_value = mock.MagicMock()
         cal = {"left_stick_magnitude": 32000, "left_stick_deg_per_sec": 60.0}
-        # The camera only reaches 112 deg after the first push, then 100 deg.
-        readings = [112.0, 100.0]
+        # After push 1 the camera sits at 112 deg (12 deg residual); the stable
+        # reader confirms it with two agreeing frames; after push 2 it reaches 100.
+        readings = [112.0, 112.0, 100.0, 100.0]
 
         def _cam(_im):
             return (readings.pop(0) if readings else 100.0), 10.0
@@ -426,6 +427,10 @@ class TestTeleportRecovery(unittest.TestCase):
             with mock.patch.dict(sys.modules, {"teleport": mock.MagicMock()}):
                 import teleport as fake_tp
 
+                # Quest-goto finds no diamond -> falls through to the anchor path.
+                fake_tp.teleport_via_quest_goto.return_value = {
+                    "ok": False, "quest_xy": None, "target_floor": None, "reason": "NO_GOLD_QUEST_DIAMOND",
+                }
                 fake_tp.teleport_to_nearest_anchor.return_value = {
                     "ok": True, "anchor": "翁法罗斯锚点", "floor": "-1层",
                 }
@@ -433,15 +438,34 @@ class TestTeleportRecovery(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["anchor"], "翁法罗斯锚点")
         self.assertEqual(res["floor"], "-1层")
+        self.assertEqual(res["strategy"], "anchor")
+        self.assertEqual([a["strategy"] for a in res["attempts"]], ["quest_goto", "anchor"])
+
+    def test_recover_via_anchor_prefers_quest_goto(self):
+        """A: quest-goto teleport runs FIRST and short-circuits the anchor path."""
+        with mock.patch.dict(sys.modules, {"teleport": mock.MagicMock()}):
+            import teleport as fake_tp
+
+            fake_tp.teleport_via_quest_goto.return_value = {
+                "ok": True, "quest_xy": [559, 343], "target_floor": "1层", "reason": "OK",
+            }
+            res = auto_story._recover_via_anchor(_FakeBackend(), "OPEN_WORLD", 7)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["strategy"], "quest_goto")
+        self.assertEqual(res["quest_xy"], [559, 343])
+        # The anchor fallback must NOT have been called.
+        fake_tp.teleport_to_nearest_anchor.assert_not_called()
 
     def test_recover_via_anchor_never_raises(self):
         with mock.patch.dict(sys.modules, {"teleport": mock.MagicMock()}):
             import teleport as fake_tp
 
+            fake_tp.teleport_via_quest_goto.side_effect = RuntimeError("boom")
             fake_tp.teleport_to_nearest_anchor.side_effect = RuntimeError("boom")
             res = auto_story._recover_via_anchor(_FakeBackend(), "OPEN_WORLD", 7)
         self.assertFalse(res["ok"])
         self.assertIn("RECOVER_EXC", res["reason"])
+        self.assertEqual([a["strategy"] for a in res["attempts"]], ["quest_goto", "anchor"])
 
     def test_stuck_loop_recovers_then_retries(self):
         """A stuck round triggers a teleport recovery and the run continues."""

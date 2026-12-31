@@ -799,3 +799,108 @@ class TestAutoStoryAndroidFixes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPostFuseKeyGuard(unittest.TestCase):
+    """B: after a failed recovery the loop must stop without pressing any key."""
+
+    def _make_fake_im(self, size=(1280, 720)):
+        from unittest import mock
+
+        im = mock.MagicMock()
+        im.size = size
+        return im
+
+    def test_fuse_stops_before_press_a_on_next_ui_frame(self):
+        import io
+        import itertools
+        import json
+        import os
+        import types
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        fake_im = self._make_fake_im()
+        fake_and = types.SimpleNamespace(
+            BUTTON_BITS={"rb": 5},
+            is_daemon_alive=lambda: (True, {"ok": True}),
+            load_android_calibration=lambda: {"left_stick_magnitude": 32000, "right_stick_magnitude": 32000, "deg_per_sec_cw": 152.0},
+            capture_pil_image=lambda: fake_im,
+            pad_reset=mock.MagicMock(),
+            pad_set=mock.MagicMock(),
+            pad_stick=mock.MagicMock(),
+            pad_btn=mock.MagicMock(),
+            tap=mock.MagicMock(),
+        )
+        fake_backends = types.ModuleType("backends")
+        fake_backends.android_scrcpy = fake_and
+
+        # 10 wall-loop rounds (no progress) -> recovery fails -> fused; the very
+        # next frame classifies as UI_OR_DIALOGUE (map still open) and must end it.
+        dists = [50.0, 45.2, 49.6, 44.7, 50.2, 44.3, 49.8, 46.5, 50.6, 45.5]
+        frames = [
+            {
+                "state": "OPEN_WORLD",
+                "heading_deg": 90.0,
+                "heading_iou": 0.8,
+                "camera_deg": 90.0,
+                "camera_snr": 10.0,
+                "has_f_prompt": False,
+                "quest": {"found": True, "deg": 90.0, "dist_px": d},
+            }
+            for d in dists
+        ]
+        frames.append({
+            "state": "UI_OR_DIALOGUE",
+            "heading_deg": -1.0,
+            "heading_iou": 0.1,
+            "camera_deg": -1.0,
+            "camera_snr": 0.0,
+            "has_f_prompt": False,
+            "quest": {"found": False, "deg": None, "dist_px": None},
+        })
+        frames.append({
+            "state": "OPEN_WORLD",
+            "heading_deg": 90.0,
+            "heading_iou": 0.8,
+            "camera_deg": 90.0,
+            "camera_snr": 10.0,
+            "has_f_prompt": False,
+            "quest": {"found": True, "deg": 90.0, "dist_px": 50.0},
+        })
+        queue = list(frames)
+        buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"HSR_BACKEND": "android_scrcpy"}),
+            mock.patch.dict(sys.modules, {"backends": fake_backends, "backends.android_scrcpy": fake_and}),
+            mock.patch.object(auto_story, "classify_state", side_effect=lambda *a, **k: queue.pop(0) if queue else frames[-1]),
+            mock.patch.object(auto_story, "_plan_next_leg", return_value={"ok": False, "reason": "NO_PATH", "heading": None, "slice_ms": None}),
+            mock.patch.object(auto_story, "_recover_via_anchor", return_value={"ok": False, "anchor": None, "reason": "NO_GOLD_QUEST_DIAMOND"}) as m_rec,
+            mock.patch.object(auto_story, "_handle_ui_or_dialogue") as m_ui,
+            mock.patch.object(auto_story.obs_mod, "detect_minimap_heading", return_value=(90.0, 0.8)),
+            mock.patch.object(auto_story.obs_mod, "compute_minimap_motion", return_value=(0.0, 1.2, False)),
+            mock.patch.object(auto_story.time, "sleep"),
+            mock.patch.object(auto_story.time, "time", side_effect=[float(i) for i in range(60)]),
+            redirect_stdout(buf),
+        ):
+            rc = auto_story.run_auto_story(max_minutes=1.0, max_no_progress_rounds=8, max_recovery_attempts=3)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(m_rec.call_count, 1)
+        # The post-fuse UI frame must NOT be handled: no PRESS_A / no dialogue taps.
+        m_ui.assert_not_called()
+        events = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
+        guard_evts = [e for e in events if e.get("action") == "POST_FUSE_KEY_GUARD"]
+        self.assertEqual(len(guard_evts), 1)
+        self.assertEqual(guard_evts[0]["state"], "UI_OR_DIALOGUE")
+        summary = events[-1]
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["stop_reason"], "RECOVER_FAILED")
+        self.assertEqual(summary["last_state"], "UI_OR_DIALOGUE")
+        # Not a single gamepad A press may happen after the fuse.
+        pressed = [c.args[0] for c in fake_and.pad_btn.call_args_list if c.args]
+        self.assertNotIn("a", pressed)
+
+
+if __name__ == "__main__":
+    unittest.main()
