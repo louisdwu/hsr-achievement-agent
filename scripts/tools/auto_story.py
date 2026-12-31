@@ -37,6 +37,7 @@ for p in (str(SCRIPT_DIR), str(SCRIPT_DIR / "tools")):
 
 import config_loader  # noqa: E402
 import observe as obs_mod  # noqa: E402
+import steer_probe  # noqa: E402
 import ui_coords  # noqa: E402
 
 try:
@@ -67,6 +68,17 @@ MAX_MARKER_WAIT_FRAMES = 2
 EDGE_CLAMP_DIST_PX = 50.0
 EDGE_CLAMP_MOVED_PX = 2.5
 EDGE_CLAMP_ALIGNED_TOL_DEG = 20.0
+# Consecutive interact prompts that do not resolve -> treat as "blocked by geometry"
+MAX_INTERACT_STREAK = 3
+# Camera bearing tolerance (deg) considered "aligned" after a closed-loop turn
+STEER_TOL_DEG = 8.0
+# How far (normalized minimap px) a clamped quest marker may be snapped onto the
+# nearest walkable pixel.  Quest markers sit on the minimap rim most of the time,
+# so a generous radius is required to obtain a route at all.
+PLAN_SNAP_RADIUS = 24
+# How far (screen px) the quest marker may drift on the minimap before the route
+# is recomputed.  Planning costs CPU, so small marker jitter must not re-trigger it.
+PLAN_REPLAN_MOVE_PX = 3.0
 QUEST_HEADERS_IGNORE = (
     "开拓任务", "开拓续闻", "冒险任务", "同行任务", "日常任务", "任务列表",
     "全部任务", "已追踪", "追踪中", "已完成", "推荐", "任务",
@@ -419,18 +431,200 @@ def _handle_combat(combat: dict[str, Any], and_b) -> str:
     return "+".join(actions) if actions else "COMBAT_WAIT"
 
 
-def _turn_step(and_b, delta_deg: float, cal: dict[str, Any]) -> int:
-    mag = int(cal.get("right_stick_magnitude", 32000))
-    # Damped right-stick gain prevents overshooting/oscillation under scrcpy frame latency
-    base_rate = float(cal.get("deg_per_sec_cw" if delta_deg >= 0 else "deg_per_sec_ccw") or cal.get("deg_per_sec") or 150.0)
-    eff_rate = max(base_rate * 1.9, 290.0)
-    gain = 0.68 if abs(delta_deg) > 40.0 else 0.58
-    step = max(-165.0, min(165.0, delta_deg * gain))
-    ms = max(60, min(420, int(round(abs(step) / eff_rate * 1000.0))))
-    rx = mag if step >= 0 else -mag
-    and_b.pad_stick(0, 0, rx, 0, ms)
+def _turn_step(and_b, delta_deg: float, cal: dict[str, Any], steer_mode: str = "right_stick") -> int:
+    """Rotate the camera by `delta_deg` using the configured steering channel.
+
+    `steer_mode`:
+      * ``right_stick`` — historical damped right-stick controller (Windows / PC).
+      * ``left_stick``  — left-stick horizontal push, the ONLY working turning channel
+        on the ``android_scrcpy`` backend (right stick rx produces no camera rotation).
+    """
+    turn = steer_probe.compute_stick_turn(delta_deg, cal, steer_mode)
+    if turn.axis == "none":
+        return 0
+    if turn.axis == "lx":
+        # Left stick horizontal push: lx>0 => clockwise (world bearing grows), lx<0 => counter-clockwise.
+        and_b.pad_stick(turn.magnitude, 0, 0, 0, turn.ms)
+    else:
+        and_b.pad_stick(0, 0, turn.magnitude, 0, turn.ms)
     time.sleep(0.22)
-    return ms
+    return turn.ms
+
+
+def _steer_closed_loop(
+    and_b,
+    target_deg: float,
+    cam_deg: float,
+    cal: dict[str, Any],
+    steer_mode: str,
+    max_iters: int = 2,
+) -> dict[str, Any]:
+    """Turn the camera onto `target_deg`, re-reading the angle after every push.
+
+    On the `android_scrcpy` backend the left-stick push turns the *character* and
+    the camera only follows afterwards, so a single open-loop push is never
+    accurate enough.  This helper therefore measures the residual error after each
+    push and applies a corrective push until the camera is close enough (or the
+    iteration budget runs out).
+    """
+    total_ms = 0
+    cur = cam_deg
+    iters = 0
+    for iters in range(1, max(1, max_iters) + 1):
+        err = angle_diff_deg(cur, target_deg) if cur >= 0 else 0.0
+        if abs(err) <= STEER_TOL_DEG:
+            break
+        total_ms += _turn_step(and_b, err, cal, steer_mode)
+        if steer_mode != steer_probe.STEER_MODE_LEFT:
+            # Right stick has no camera lag on PC: one push is enough.
+            break
+        time.sleep(0.25)
+        try:
+            im = and_b.capture_pil_image()
+            cur = obs_mod.detect_minimap_camera(im)[0]
+            if cur < 0:
+                cur = obs_mod.detect_minimap_heading(im)[0]
+        except Exception:
+            break
+    return {"turn_ms": total_ms, "iters": iters, "final_cam": cur}
+
+
+def _plan_next_leg(im, marker: dict[str, Any]) -> dict[str, Any]:
+    """Plan a walkable path from the player to the quest marker on the minimap.
+
+    Returns a dict with:
+      ``ok``       - whether a usable path was produced
+      ``heading``  - world bearing (deg) of the first path segment to follow
+      ``slice_ms`` - suggested sprint duration for that segment
+      ``reason``   - why planning failed (for the fallback log)
+
+    Planning failure must never abort a run: the caller falls back to the plain
+    "dash straight at the marker" behaviour.
+    """
+    center = marker.get("center")
+    if not center:
+        return {"ok": False, "reason": "NO_MARKER_CENTER", "heading": None, "slice_ms": None}
+    try:
+        import minimap_planner as mp
+
+        roi = mp.minimap_roi(im)
+        nx, ny = mp.screen_px_to_normalized(center[0], center[1], roi)
+        target = (int(round(nx)), int(round(ny)))
+        # The quest marker is usually clamped to the minimap rim, i.e. outside
+        # the walkable polygon -> snap generously so a route can still be found.
+        res, _ = mp.plan_from_pil(im, label="auto_story", target=target, render_diag=False, snap_radius=PLAN_SNAP_RADIUS)
+    except Exception as exc:  # planner must never take the run down
+        return {"ok": False, "reason": f"PLAN_EXC:{exc}", "heading": None, "slice_ms": None}
+
+    if not res.get("has_geometry", True):
+        return {"ok": False, "reason": "NO_MINIMAP_GEOMETRY", "heading": None, "slice_ms": None}
+    segs = res.get("segments") or []
+    if not segs:
+        return {"ok": False, "reason": "NO_PATH", "heading": None, "slice_ms": None}
+
+    seg0 = segs[0]
+    heading = float(seg0["heading_deg"])
+    # Cap each sprint slice so we replan around corners instead of hugging walls.
+    slice_ms = max(320, min(1350, int(seg0.get("est_sprint_ms") or 900)))
+    return {
+        "ok": True,
+        "reason": "PLANNED",
+        "heading": heading,
+        "slice_ms": slice_ms,
+        "segments": len(segs),
+        "path_px_len": res.get("path_px_len"),
+        "walkable_ratio": res.get("walkable_ratio"),
+        "goal_xy": res.get("goal_xy"),
+    }
+
+
+def _reprobe_steer_mode(and_b, cal: dict[str, Any], current_mode: str) -> str:
+    """Re-detect the steering channel after a teleport (scene/floor may have changed).
+
+    If the calibration pins an explicit `steer_mode` we keep it; otherwise the
+    right-stick effectiveness is re-measured and the left stick is used when the
+    right stick turns out to be dead again.
+    """
+    explicit = str(cal.get("steer_mode") or "").strip().lower()
+    if explicit in steer_probe.STEER_MODES:
+        return explicit
+    try:
+        probe = steer_probe.probe_steer_mode(and_b)
+    except Exception:
+        return current_mode
+    return steer_probe.resolve_steer_mode(cal, probe)
+
+
+def _read_map_context(and_b) -> dict[str, Any]:
+    """Read the current floor / submap from the big map (opens it if needed).
+
+    Returns ``{"floor": str, "submap": str, "ok": bool}``.  Never raises: a failure
+    just means "floor unknown" and the caller keeps the previous value.
+    """
+    out: dict[str, Any] = {"floor": "", "submap": "", "ok": False}
+    try:
+        import teleport as tp
+
+        with tp.TeleportRunner(backend="android_scrcpy") as runner:
+            hdr = runner.ensure_map_open()
+            im = runner.grab_pil()
+            out["submap"] = hdr.get("submap_guess") or ""
+            out["floor"] = runner.detect_current_floor(im)
+            out["ok"] = bool(out["floor"] or out["submap"])
+    except Exception:
+        return out
+    return out
+
+
+def _recover_via_anchor(and_b, state: str, step_num: int) -> dict[str, Any]:
+    """Stuck recovery: teleport back to the nearest realm anchor, then re-plan.
+
+    Rule (user, 2026-12-31): when stuck, teleport back to a realm anchor FIRST and
+    retry, instead of grinding against the wall or turning in place.
+
+    Never raises: a failed recovery is reported as ``{"ok": False, ...}`` so the
+    caller can count attempts and eventually escalate to `needs_attention`.
+    """
+    result: dict[str, Any] = {"ok": False, "anchor": None, "reason": "UNKNOWN"}
+    try:
+        import teleport as tp
+
+        res = tp.teleport_to_nearest_anchor(backend="android_scrcpy")
+    except Exception as exc:
+        result["reason"] = f"RECOVER_EXC:{exc}"
+        print(json.dumps({"step": step_num, "state": state, "action": "RECOVER_FAILED", "reason": result["reason"]}, ensure_ascii=False), flush=True)
+        return result
+
+    result["ok"] = bool(res.get("ok"))
+    result["anchor"] = res.get("anchor")
+    result["reason"] = res.get("reason") or ("OK" if result["ok"] else "RECOVER_FAILED")
+    result["floor"] = res.get("floor")
+    result["submap"] = res.get("submap")
+    print(json.dumps({
+        "step": step_num,
+        "state": state,
+        "action": "RECOVER_TELEPORT" if result["ok"] else "RECOVER_FAILED",
+        "anchor": result["anchor"],
+        "floor": result["floor"],
+        "submap": result.get("submap"),
+        "reason": result["reason"],
+    }, ensure_ascii=False), flush=True)
+    return result
+
+
+def _handle_interact_prompt(and_b, im, f_text: str) -> str:
+    """Press A on an interact prompt (调查 / 门 / 闸门).
+
+    Android quirk: a long press can be swallowed by the game, and 150 ms is only
+    reliable for plain world interactions.  Portrait-style prompts (调查 / 门 / 闸门)
+    need 250-350 ms, so pick the hold time from the prompt text.
+    """
+    blocked, _ = ui_coords.is_blocked_text(f_text)
+    if blocked:
+        return "INTERACT_BLOCKED"
+    hold = 300 if any(k in f_text for k in ("调查", "门", "闸门")) else 150
+    and_b.pad_btn("a", hold)
+    return f"INTERACT_A:{hold}"
 
 
 def run_auto_story(
@@ -441,7 +635,11 @@ def run_auto_story(
     max_no_progress_rounds: int = 8,
     auto_next_quest: bool = True,
     max_quest_switches: int = 10,
+    steer_mode: str | None = None,
+    max_recovery_attempts: int = 3,
+    enable_planner: bool = True,
 ) -> int:
+
     if config_loader.get_backend() != "android_scrcpy":
         print(json.dumps({"ok": False, "error": "auto_story.py currently targets HSR_BACKEND=android_scrcpy"}, ensure_ascii=False))
         return 1
@@ -457,6 +655,18 @@ def run_auto_story(
     l_mag = int(cal.get("left_stick_magnitude", 32000))
     rb_mask = 1 << and_b.BUTTON_BITS["rb"]
     skipped_quests = _load_skip_list()
+
+    # Steering channel: on this backend the right stick cannot rotate the camera at
+    # all, so probe once and fall back to the left-stick horizontal push.
+    probe_result = None
+    if steer_mode is None:
+        try:
+            probe_result = steer_probe.probe_steer_mode(and_b)
+        except Exception as exc:
+            probe_result = {"right_stick_effective": False, "error": str(exc)}
+    resolved_mode = steer_probe.resolve_steer_mode(cal, probe_result)
+    if steer_mode is not None:
+        resolved_mode = steer_mode
 
     t0 = time.time()
     deadline = t0 + max(0.5, max_minutes) * 60.0
@@ -477,6 +687,12 @@ def run_auto_story(
     last_marker_dist_px: float | None = None
     last_marker_aligned = False
     marker_probe_streak = 0
+    recovery_attempts = 0
+    interact_streak = 0
+    current_floor = ""
+    current_submap = ""
+    plan_cache: dict[str, Any] | None = None
+    plan_cache_marker: tuple[float, float] | None = None
 
     def _reset_marker_tracking() -> None:
         nonlocal no_marker_streak, marker_probe_streak
@@ -496,7 +712,12 @@ def run_auto_story(
         "auto_next_quest": auto_next_quest,
         "max_quest_switches": max_quest_switches,
         "skipped_loaded": len(skipped_quests),
+        "steer_mode": resolved_mode,
+        "steer_probe": probe_result,
+        "enable_planner": enable_planner,
+        "max_recovery_attempts": max_recovery_attempts,
     }), flush=True)
+
 
     try:
         while time.time() < deadline:
@@ -571,15 +792,39 @@ def run_auto_story(
                 steer_streak = 0
                 and_b.pad_reset()
                 f_txt = obs_mod.ocr_f_prompt_text(im) or ""
-                if not ui_coords.is_blocked_text(f_txt)[0]:
-                    and_b.pad_btn("a", 150)
-                    print(json.dumps({"step": step_num, "state": state, "action": "INTERACT_A", "f_text": f_txt}, ensure_ascii=False), flush=True)
+                act = _handle_interact_prompt(and_b, im, f_txt)
+                if act != "INTERACT_BLOCKED":
+                    interact_streak += 1
+                    print(json.dumps({"step": step_num, "state": state, "action": act, "f_text": f_txt, "streak": interact_streak}, ensure_ascii=False), flush=True)
                     time.sleep(0.9)
-                    stuck_streak = 0
-                    _reset_marker_tracking()
-                    best_dist_px = None
-                    no_progress_rounds = 0
-                    continue
+                    if interact_streak >= MAX_INTERACT_STREAK:
+                        # The prompt does not go away: something is blocking us.
+                        # Teleport back to an anchor instead of mashing A forever.
+                        interact_streak = 0
+                        rec = _recover_via_anchor(and_b, state, step_num)
+                        if rec.get("ok"):
+                            recovery_attempts = 0
+                            stuck_streak = 0
+                            best_dist_px = None
+                            no_progress_rounds = 0
+                            plan_cache = None
+                            plan_cache_marker = None
+                            _reset_marker_tracking()
+                            continue
+                        recovery_attempts += 1
+                        if recovery_attempts >= max_recovery_attempts:
+                            stop_reason = "INTERACT_BLOCKED"
+                            last_im = im
+                            last_state = state
+                            break
+                    else:
+                        stuck_streak = 0
+                        _reset_marker_tracking()
+                        best_dist_px = None
+                        no_progress_rounds = 0
+                        continue
+                else:
+                    interact_streak = 0
 
             q = info["quest"]
             if not q["found"]:
@@ -632,7 +877,50 @@ def run_auto_story(
             use_cam = info["camera_deg"] >= 0 and info.get("camera_snr", 0.0) >= 4.0
             cam = info["camera_deg"] if use_cam else info["heading_deg"]
             src = "cam" if use_cam else "hdg"
-            target_deg = q["deg"]
+
+            # Plan a walkable route on the minimap instead of dashing straight at the
+            # marker.  Complex maps (Amphoreus multi-floor interiors) need the detour.
+            # Planning costs ~50-150 ms of CPU, so the result is cached and only
+            # recomputed when the marker has actually moved (or after a sprint,
+            # which invalidates the cache).
+            plan = None
+            if enable_planner:
+                center = q.get("center")
+                marker_key = (float(center[0]), float(center[1])) if center else None
+                stale = (
+                    marker_key is None
+                    or plan_cache is None
+                    or plan_cache_marker is None
+                    or math.hypot(
+                        marker_key[0] - plan_cache_marker[0],
+                        marker_key[1] - plan_cache_marker[1],
+                    ) > PLAN_REPLAN_MOVE_PX
+                )
+                if stale:
+                    plan = _plan_next_leg(im, q)
+                    plan_cache = plan
+                    plan_cache_marker = marker_key
+                else:
+                    plan = plan_cache
+
+            if plan and plan.get("ok"):
+                target_deg = float(plan["heading"])
+                run_ms = int(plan["slice_ms"])
+                nav_src = "plan"
+            else:
+                # Planner unavailable / no geometry -> fall back to the plain
+                # "walk straight at the marker" behaviour (never abort the run).
+                target_deg = q["deg"]
+                run_ms = 750 if (q["dist_px"] is not None and q["dist_px"] < 26.0) else 1200
+                nav_src = "direct"
+                if enable_planner and plan is not None and plan.get("reason") != "PLANNED":
+                    print(json.dumps({
+                        "step": step_num,
+                        "state": state,
+                        "action": "PLAN_FALLBACK",
+                        "reason": plan.get("reason"),
+                    }), flush=True)
+
             err = angle_diff_deg(cam, target_deg) if cam >= 0 else 0.0
             # Remember where/how the marker was last seen for the lost-marker recovery above.
             last_marker_deg = target_deg
@@ -642,13 +930,21 @@ def run_auto_story(
             if abs(err) > 18.0 and steer_streak < 4:
                 steer_streak += 1
                 and_b.pad_reset()
-                turn_ms = _turn_step(and_b, err, cal)
-                print(json.dumps({"step": step_num, "state": state, "action": "STEER", "src": src, "cam": round(cam, 1), "target": target_deg, "err": round(err, 1), "turn_ms": turn_ms, "streak": steer_streak}), flush=True)
+                if resolved_mode == steer_probe.STEER_MODE_LEFT:
+                    # Closed loop: the camera lags the character on this backend,
+                    # so push, re-measure and correct.
+                    sl = _steer_closed_loop(and_b, target_deg, cam, cal, resolved_mode)
+                    turn_ms = sl["turn_ms"]
+                    cam_after = sl["final_cam"]
+                else:
+                    turn_ms = _turn_step(and_b, err, cal, resolved_mode)
+                    cam_after = cam
+                print(json.dumps({"step": step_num, "state": state, "action": "STEER", "src": src, "nav": nav_src, "cam": round(cam, 1), "target": target_deg, "err": round(err, 1), "turn_ms": turn_ms, "streak": steer_streak, "steer_mode": resolved_mode, "cam_after": round(cam_after, 1) if cam_after >= 0 else None}), flush=True)
                 continue
 
             steer_streak = 0
-            # Sprint toward the yellow quest marker for ~1.1s, then check motion
-            run_ms = 750 if (q["dist_px"] is not None and q["dist_px"] < 26.0) else 1200
+            # Sprint along the planned leg (or straight at the marker) for one slice,
+            # then re-plan from the fresh frame.
             and_b.pad_set(lx=0, ly=-l_mag, rx=0, ry=0, buttons=rb_mask)
             time.sleep(run_ms / 1000.0)
             and_b.pad_reset()
@@ -656,6 +952,9 @@ def run_auto_story(
             im_after = and_b.capture_pil_image()
             _, iou_a = obs_mod.detect_minimap_heading(im_after)
             _, moved_px, possibly_stuck = obs_mod.compute_minimap_motion(im_after, iou_a)
+            # The player moved: the old route is stale, force a re-plan next round.
+            plan_cache = None
+            plan_cache_marker = None
 
             if possibly_stuck:
                 stuck_streak += 1
@@ -665,26 +964,37 @@ def run_auto_story(
                 and_b.pad_stick(side, -l_mag // 2, 0, 0, 750)
                 print(json.dumps({"step": step_num, "state": state, "action": "UNSTICK", "streak": stuck_streak, "moved_px": moved_px}), flush=True)
                 if stuck_streak >= max_stall_rounds:
-                    if auto_next_quest and quests_switched < max_quest_switches:
-                        cur_title = _read_current_quest_title(im_after)
-                        sw = _switch_to_next_quest(and_b, skipped_quests, cur_title)
-                        print(json.dumps({"step": step_num, "state": state, "action": "SWITCH_QUEST_ON_STUCK", "prev": cur_title, **sw}, ensure_ascii=False), flush=True)
-                        if not sw.get("ok"):
-                            stop_reason = sw.get("reason", "ALL_QUESTS_EXHAUSTED")
-                            last_im = im_after
-                            break
-                        quests_switched += 1
-                        _reset_marker_tracking()
+                    # Stuck: teleport back to a realm anchor and retry from there
+                    # instead of stopping the whole run.
+                    rec = _recover_via_anchor(and_b, state, step_num)
+                    if rec.get("ok"):
+                        recovery_attempts = 0
                         stuck_streak = 0
                         best_dist_px = None
                         no_progress_rounds = 0
+                        steer_streak = 0
+                        _reset_marker_tracking()
+                        plan_cache = None
+                        plan_cache_marker = None
+                        last_im = im_after
+                        last_state = state
+                        # Teleporting can change the floor / scene: re-read the map
+                        # context and re-probe the steering mode.
+                        ctx = _read_map_context(and_b)
+                        if ctx.get("floor"):
+                            current_floor = ctx["floor"]
+                        if ctx.get("submap"):
+                            current_submap = ctx["submap"]
+                        resolved_mode = _reprobe_steer_mode(and_b, cal, resolved_mode)
                         continue
-                    stop_reason = "STUCK_MAX_ROUNDS"
-                    last_im = im_after
-                    break
+                    recovery_attempts += 1
+                    if recovery_attempts >= max_recovery_attempts:
+                        stop_reason = "RECOVERY_EXHAUSTED"
+                        last_im = im_after
+                        break
             else:
                 stuck_streak = 0
-                print(json.dumps({"step": step_num, "state": state, "action": "RUN", "run_ms": run_ms, "dist_px": q["dist_px"], "moved_px": moved_px, "src": src, "err": round(err, 1)}), flush=True)
+                print(json.dumps({"step": step_num, "state": state, "action": "RUN", "run_ms": run_ms, "nav": nav_src, "dist_px": q["dist_px"], "moved_px": moved_px, "src": src, "err": round(err, 1), "floor": current_floor, "submap": current_submap}), flush=True)
 
             dist_px = q["dist_px"]
             if dist_px is not None:
@@ -711,10 +1021,31 @@ def run_auto_story(
                             "dist_px": dist_px,
                             "rounds": no_progress_rounds,
                         }), flush=True)
-                        stop_reason = "NO_PROGRESS_WALL_LOOP"
-                        last_im = im_after
-                        last_state = state
-                        break
+                        # No progress against the wall: recover via teleport, then retry.
+                        rec = _recover_via_anchor(and_b, state, step_num)
+                        if rec.get("ok"):
+                            recovery_attempts = 0
+                            no_progress_rounds = 0
+                            best_dist_px = None
+                            steer_streak = 0
+                            _reset_marker_tracking()
+                            plan_cache = None
+                            plan_cache_marker = None
+                            last_im = im_after
+                            last_state = state
+                            ctx = _read_map_context(and_b)
+                            if ctx.get("floor"):
+                                current_floor = ctx["floor"]
+                            if ctx.get("submap"):
+                                current_submap = ctx["submap"]
+                            resolved_mode = _reprobe_steer_mode(and_b, cal, resolved_mode)
+                            continue
+                        recovery_attempts += 1
+                        if recovery_attempts >= max_recovery_attempts:
+                            stop_reason = "NO_PROGRESS_WALL_LOOP"
+                            last_im = im_after
+                            last_state = state
+                            break
             last_state = state
 
     except KeyboardInterrupt:
@@ -754,6 +1085,12 @@ def main() -> int:
     parser.add_argument("--max-no-progress-rounds", type=int, default=8, help="Stop after N OPEN_WORLD RUN/UNSTICK rounds without quest dist_px shrinking by >4px (0 disables)")
     parser.add_argument("--no-next-quest", action="store_true", help="Do not auto-switch to the next quest when current finishes or stalls")
     parser.add_argument("--max-quest-switches", type=int, default=10, help="Max automatic quest switches per run")
+    parser.add_argument("--steer-mode", default=None, choices=["right_stick", "left_stick"],
+                        help="Force the steering channel (default: probe once, then auto-select)")
+    parser.add_argument("--no-planner", action="store_true",
+                        help="Disable minimap A* path planning (fall back to straight-line dashes)")
+    parser.add_argument("--max-recovery-attempts", type=int, default=3,
+                        help="Max consecutive failed teleport recoveries before stopping (needs_attention)")
     args = parser.parse_args()
 
     if args.image:
@@ -769,6 +1106,9 @@ def main() -> int:
         max_no_progress_rounds=args.max_no_progress_rounds,
         auto_next_quest=(not args.no_next_quest),
         max_quest_switches=args.max_quest_switches,
+        steer_mode=args.steer_mode,
+        max_recovery_attempts=args.max_recovery_attempts,
+        enable_planner=(not args.no_planner),
     )
 
 

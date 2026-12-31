@@ -254,6 +254,11 @@ def load_android_calibration() -> dict[str, Any]:
         "deg_per_sec": 105.0,
         "right_stick_magnitude": 32000,
         "left_stick_magnitude": 32000,
+        # The right stick cannot rotate the camera on this backend (rx produces no
+        # camera motion); the left stick horizontal push is the working channel.
+        "left_stick_deg_per_sec": 58.9,
+        "steer_mode": "left_stick",
+        "min_turn_deg": 6.0,
         "turn_settle_ms": 120,
     }
     for p in (SCRIPT_DIR / "calibration.android.example.json", ANDROID_CAL_PATH):

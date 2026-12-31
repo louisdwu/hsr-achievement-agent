@@ -238,6 +238,7 @@ class TestAutoStoryAndroidFixes(unittest.TestCase):
 
     def test_run_auto_story_combat_debounce_and_steer_cap(self):
         import io
+        import itertools
         import json
         import os
         import types
@@ -392,6 +393,7 @@ class TestAutoStoryAndroidFixes(unittest.TestCase):
 
     def test_run_auto_story_stops_and_saves_debug_on_minigame_2d(self):
         import io
+        import itertools
         import json
         import os
         import tempfile
@@ -444,7 +446,9 @@ class TestAutoStoryAndroidFixes(unittest.TestCase):
         self.assertEqual(summary["last_state"], "MINIGAME_2D")
 
     def test_run_auto_story_no_progress_wall_loop_stops(self):
+        """No-progress wall loop -> teleport recovery retries -> stop after the cap."""
         import io
+        import itertools
         import json
         import os
         import tempfile
@@ -480,6 +484,9 @@ class TestAutoStoryAndroidFixes(unittest.TestCase):
             }
             for d in dists
         ]
+        # Cycle the frames: the wall-loop detector now retries via teleport recovery
+        # instead of stopping on the first detection.
+        cycle = itertools.cycle(frames)
         buf = io.StringIO()
         with tempfile.TemporaryDirectory() as td:
             debug_path = pathlib.Path(td) / "auto_story_stop.jpg"
@@ -487,12 +494,15 @@ class TestAutoStoryAndroidFixes(unittest.TestCase):
                 mock.patch.dict(os.environ, {"HSR_BACKEND": "android_scrcpy"}),
                 mock.patch.dict(sys.modules, {"backends": fake_backends, "backends.android_scrcpy": fake_and}),
                 mock.patch.object(auto_story, "DEBUG_OUT", debug_path),
-                mock.patch.object(auto_story, "classify_state", side_effect=frames),
+                mock.patch.object(auto_story, "classify_state", side_effect=lambda *a, **k: next(cycle)),
+                mock.patch.object(auto_story, "_plan_next_leg", return_value={"ok": False, "reason": "NO_PATH", "heading": None, "slice_ms": None}),
+                # Recovery is unavailable -> the run must escalate instead of hanging.
+                mock.patch.object(auto_story, "_recover_via_anchor", return_value={"ok": False, "anchor": None, "reason": "NO_ANCHOR"}) as m_rec,
                 mock.patch.object(auto_story.obs_mod, "detect_minimap_heading", return_value=(90.0, 0.8)),
                 # Genuine stall: moved_px < 2.5 must not qualify as edge-clamped travel
                 mock.patch.object(auto_story.obs_mod, "compute_minimap_motion", return_value=(0.0, 1.2, False)),
                 mock.patch.object(auto_story.time, "sleep"),
-                mock.patch.object(auto_story.time, "time", side_effect=[float(i) for i in range(30)]),
+                mock.patch.object(auto_story.time, "time", side_effect=[float(i) for i in range(60)]),
                 redirect_stdout(buf),
             ):
                 rc = auto_story.run_auto_story(max_minutes=1.0, max_no_progress_rounds=8)
@@ -500,11 +510,13 @@ class TestAutoStoryAndroidFixes(unittest.TestCase):
         self.assertEqual(rc, 0)
         events = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
         stop_evts = [e for e in events if e.get("action") == "NO_PROGRESS_WALL_LOOP"]
-        self.assertEqual(len(stop_evts), 1)
+        self.assertGreaterEqual(len(stop_evts), 1)
         self.assertEqual(stop_evts[0]["state"], "OPEN_WORLD")
         self.assertEqual(stop_evts[0]["best_dist_px"], 45.2)
         self.assertEqual(stop_evts[0]["dist_px"], 45.2)
         self.assertEqual(stop_evts[0]["rounds"], 8)
+        # Recovery was attempted, and the run gave up after the configured cap.
+        self.assertGreaterEqual(m_rec.call_count, 1)
         summary = events[-1]
         self.assertFalse(summary["ok"])
         self.assertEqual(summary["stop_reason"], "NO_PROGRESS_WALL_LOOP")
@@ -513,6 +525,7 @@ class TestAutoStoryAndroidFixes(unittest.TestCase):
 
     def test_run_auto_story_progress_does_not_trigger_wall_loop(self):
         import io
+        import itertools
         import json
         import os
         import types
@@ -572,6 +585,7 @@ class TestAutoStoryAndroidFixes(unittest.TestCase):
 
     def test_run_auto_story_clamped_edge_fast_run_does_not_trigger_wall_loop(self):
         import io
+        import itertools
         import json
         import os
         import types
@@ -665,6 +679,7 @@ class TestAutoStoryAndroidFixes(unittest.TestCase):
     def _run_with_frames(self, frames, **kwargs):
         import io
         import itertools
+        import itertools
         import json
         import os
         import tempfile
@@ -749,6 +764,7 @@ class TestAutoStoryAndroidFixes(unittest.TestCase):
 
     def test_edge_clamped_slow_forward_travel_does_not_trigger_wall_loop(self):
         import io
+        import itertools
         import json
         import os
         import tempfile
