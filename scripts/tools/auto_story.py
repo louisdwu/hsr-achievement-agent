@@ -646,7 +646,10 @@ def run_auto_story(
 
             dist_px = q["dist_px"]
             if dist_px is not None:
-                if best_dist_px is None or dist_px < best_dist_px - 4.0:
+                if not possibly_stuck and dist_px >= 52.0 and moved_px is not None and moved_px >= 4.0:
+                    # Target marker is clamped at the minimap edge while we are genuinely sprinting forward.
+                    no_progress_rounds = 0
+                elif best_dist_px is None or dist_px < best_dist_px - 4.0:
                     best_dist_px = dist_px
                     no_progress_rounds = 0
                 else:

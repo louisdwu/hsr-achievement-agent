@@ -569,6 +569,65 @@ class TestAutoStoryAndroidFixes(unittest.TestCase):
         self.assertTrue(summary["ok"])
         self.assertEqual(summary["stop_reason"], "MAX_TIME")
 
+    def test_run_auto_story_clamped_edge_fast_run_does_not_trigger_wall_loop(self):
+        import io
+        import json
+        import os
+        import types
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        fake_im = self._make_fake_im()
+        fake_and = types.SimpleNamespace(
+            BUTTON_BITS={"rb": 5},
+            is_daemon_alive=lambda: (True, {"ok": True}),
+            load_android_calibration=lambda: {"left_stick_magnitude": 32000, "right_stick_magnitude": 32000, "deg_per_sec_cw": 152.0},
+            capture_pil_image=lambda: fake_im,
+            pad_reset=mock.MagicMock(),
+            pad_set=mock.MagicMock(),
+            pad_stick=mock.MagicMock(),
+            pad_btn=mock.MagicMock(),
+            tap=mock.MagicMock(),
+        )
+        fake_backends = types.ModuleType("backends")
+        fake_backends.android_scrcpy = fake_and
+
+        rounds = 12
+        frames = [
+            {
+                "state": "OPEN_WORLD",
+                "heading_deg": 0.0,
+                "heading_iou": 0.8,
+                "camera_deg": 0.0,
+                "camera_snr": 10.0,
+                "has_f_prompt": False,
+                "quest": {"found": True, "deg": 0.0, "dist_px": 58.0},
+            }
+            for _ in range(rounds)
+        ]
+        # t0=0.0, deadline=60.0 -> allow 12 loop iterations then exit MAX_TIME
+        times = [0.0] + [float(i + 1) for i in range(rounds)] + [9999.0, 10000.0]
+        buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"HSR_BACKEND": "android_scrcpy"}),
+            mock.patch.dict(sys.modules, {"backends": fake_backends, "backends.android_scrcpy": fake_and}),
+            mock.patch.object(auto_story, "classify_state", side_effect=frames),
+            mock.patch.object(auto_story.obs_mod, "detect_minimap_heading", return_value=(0.0, 0.8)),
+            mock.patch.object(auto_story.obs_mod, "compute_minimap_motion", return_value=(0.0, 8.0, False)),
+            mock.patch.object(auto_story.time, "sleep"),
+            mock.patch.object(auto_story.time, "time", side_effect=times),
+            redirect_stdout(buf),
+        ):
+            rc = auto_story.run_auto_story(max_minutes=1.0, max_no_progress_rounds=8)
+
+        self.assertEqual(rc, 0)
+        events = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
+        self.assertEqual([e for e in events if e.get("action") == "NO_PROGRESS_WALL_LOOP"], [])
+        self.assertEqual(len([e for e in events if e.get("action") == "RUN"]), rounds)
+        summary = events[-1]
+        self.assertTrue(summary["ok"])
+        self.assertEqual(summary["stop_reason"], "MAX_TIME")
+
 
 if __name__ == "__main__":
     unittest.main()
