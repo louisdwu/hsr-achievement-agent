@@ -489,7 +489,8 @@ class TestAutoStoryAndroidFixes(unittest.TestCase):
                 mock.patch.object(auto_story, "DEBUG_OUT", debug_path),
                 mock.patch.object(auto_story, "classify_state", side_effect=frames),
                 mock.patch.object(auto_story.obs_mod, "detect_minimap_heading", return_value=(90.0, 0.8)),
-                mock.patch.object(auto_story.obs_mod, "compute_minimap_motion", return_value=(0.0, 3.2, False)),
+                # Genuine stall: moved_px < 2.5 must not qualify as edge-clamped travel
+                mock.patch.object(auto_story.obs_mod, "compute_minimap_motion", return_value=(0.0, 1.2, False)),
                 mock.patch.object(auto_story.time, "sleep"),
                 mock.patch.object(auto_story.time, "time", side_effect=[float(i) for i in range(30)]),
                 redirect_stdout(buf),
@@ -627,6 +628,157 @@ class TestAutoStoryAndroidFixes(unittest.TestCase):
         summary = events[-1]
         self.assertTrue(summary["ok"])
         self.assertEqual(summary["stop_reason"], "MAX_TIME")
+
+
+    def _make_fake_backend(self):
+        import types
+        from unittest import mock
+
+        fake_im = self._make_fake_im()
+        fake_and = types.SimpleNamespace(
+            BUTTON_BITS={"rb": 5},
+            is_daemon_alive=lambda: (True, {"ok": True}),
+            load_android_calibration=lambda: {"left_stick_magnitude": 32000, "right_stick_magnitude": 32000, "deg_per_sec_cw": 152.0},
+            capture_pil_image=lambda: fake_im,
+            pad_reset=mock.MagicMock(),
+            pad_set=mock.MagicMock(),
+            pad_stick=mock.MagicMock(),
+            pad_btn=mock.MagicMock(),
+            tap=mock.MagicMock(),
+        )
+        fake_backends = types.ModuleType("backends")
+        fake_backends.android_scrcpy = fake_and
+        return fake_im, fake_and, fake_backends
+
+    @staticmethod
+    def _open_world_frame(found: bool, dist_px: float = 32.0, deg: float = 90.0, cam: float = 90.0):
+        return {
+            "state": "OPEN_WORLD",
+            "heading_deg": cam,
+            "heading_iou": 0.8,
+            "camera_deg": cam,
+            "camera_snr": 10.0,
+            "has_f_prompt": False,
+            "quest": {"found": found, "deg": deg, "dist_px": dist_px},
+        }
+
+    def _run_with_frames(self, frames, **kwargs):
+        import io
+        import itertools
+        import json
+        import os
+        import tempfile
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        fake_im, fake_and, fake_backends = self._make_fake_backend()
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as td:
+            debug_path = pathlib.Path(td) / "auto_story_stop.jpg"
+            with (
+                mock.patch.dict(os.environ, {"HSR_BACKEND": "android_scrcpy"}),
+                mock.patch.dict(sys.modules, {"backends": fake_backends, "backends.android_scrcpy": fake_and}),
+                mock.patch.object(auto_story, "DEBUG_OUT", debug_path),
+                mock.patch.object(auto_story, "classify_state", side_effect=frames),
+                mock.patch.object(auto_story, "_switch_to_next_quest") as m_switch,
+                mock.patch.object(auto_story.obs_mod, "detect_minimap_heading", return_value=(90.0, 0.8)),
+                mock.patch.object(auto_story.obs_mod, "compute_minimap_motion", return_value=(0.0, 6.0, False)),
+                mock.patch.object(auto_story.time, "sleep"),
+                mock.patch.object(auto_story.time, "time", side_effect=itertools.count().__next__),
+                redirect_stdout(buf),
+            ):
+                rc = auto_story.run_auto_story(max_minutes=1.0, **kwargs)
+        events = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
+        return rc, events, fake_and, m_switch
+
+    def test_lost_marker_near_aligned_dashes_with_rb_then_stops(self):
+        # Last marker at dist=32 with err=0 -> occlusion near target: 3 RB dashes, then safe stop
+        frames = [self._open_world_frame(True)] + [self._open_world_frame(False)] * 4
+        rc, events, fake_and, m_switch = self._run_with_frames(frames)
+
+        self.assertEqual(rc, 0)
+        probes = [e for e in events if e.get("action") == "NO_MARKER_DASH_PROBE"]
+        self.assertEqual([e["probe"] for e in probes], [1, 2, 3])
+        self.assertTrue(all(e["run_ms"] == 1000 for e in probes))
+        self.assertEqual([e["last_dist_px"] for e in probes], [32.0] * 3)
+        fake_and.tap.assert_not_called()
+        fake_and.pad_btn.assert_not_called()
+        m_switch.assert_not_called()
+        self.assertEqual(fake_and.pad_set.call_count, 4)  # 1 RUN + 3 probes
+        for call in fake_and.pad_set.call_args_list:
+            self.assertEqual(call.kwargs, {"lx": 0, "ly": -32000, "rx": 0, "ry": 0, "buttons": 32})
+        self.assertEqual(events[-1]["stop_reason"], "NO_QUEST_MARKER")
+
+    def test_lost_marker_recovers_after_probe_and_resumes(self):
+        frames = [
+            self._open_world_frame(True),
+            self._open_world_frame(False),
+            self._open_world_frame(True),
+            self._open_world_frame(False),
+            self._open_world_frame(False),
+            self._open_world_frame(False),
+            self._open_world_frame(False),
+        ]
+        rc, events, fake_and, m_switch = self._run_with_frames(frames)
+
+        self.assertEqual(rc, 0)
+        probes = [e for e in events if e.get("action") == "NO_MARKER_DASH_PROBE"]
+        # Probe counter resets when the marker reappears: 1 probe, 1 RUN, then 3 probes
+        self.assertEqual([e["probe"] for e in probes], [1, 1, 2, 3])
+        self.assertEqual(len([e for e in events if e.get("action") == "RUN"]), 2)
+        fake_and.tap.assert_not_called()
+        m_switch.assert_not_called()
+        self.assertEqual(events[-1]["stop_reason"], "NO_QUEST_MARKER")
+
+    def test_lost_marker_far_or_unaligned_waits_then_stops_without_taps(self):
+        for dist_px, cam in ((60.0, 90.0), (32.0, 0.0)):
+            with self.subTest(dist_px=dist_px, cam=cam):
+                frames = [self._open_world_frame(True, dist_px=dist_px, cam=cam)] + [self._open_world_frame(False)] * 3
+                rc, events, fake_and, m_switch = self._run_with_frames(frames)
+
+                self.assertEqual(rc, 0)
+                waits = [e for e in events if e.get("action") == "WAIT_MARKER"]
+                self.assertEqual([e["streak"] for e in waits], [1, 2])
+                self.assertEqual([e for e in events if e.get("action") == "NO_MARKER_DASH_PROBE"], [])
+                fake_and.tap.assert_not_called()
+                fake_and.pad_btn.assert_not_called()
+                if cam == 0.0:
+                    fake_and.pad_set.assert_not_called()  # STEER frame, no sprint at all
+                m_switch.assert_not_called()
+                self.assertEqual(events[-1]["stop_reason"], "NO_QUEST_MARKER")
+
+    def test_edge_clamped_slow_forward_travel_does_not_trigger_wall_loop(self):
+        import io
+        import json
+        import os
+        import tempfile
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        fake_im, fake_and, fake_backends = self._make_fake_backend()
+        rounds = 12
+        times = [0.0] + [float(i + 1) for i in range(rounds)] + [9999.0, 10000.0]
+        frames = [self._open_world_frame(True, dist_px=54.0, deg=0.0, cam=0.0) for _ in range(rounds)]
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                mock.patch.dict(os.environ, {"HSR_BACKEND": "android_scrcpy"}),
+                mock.patch.dict(sys.modules, {"backends": fake_backends, "backends.android_scrcpy": fake_and}),
+                mock.patch.object(auto_story, "DEBUG_OUT", pathlib.Path(td) / "auto_story_stop.jpg"),
+                mock.patch.object(auto_story, "classify_state", side_effect=frames),
+                mock.patch.object(auto_story.obs_mod, "detect_minimap_heading", return_value=(0.0, 0.8)),
+                mock.patch.object(auto_story.obs_mod, "compute_minimap_motion", return_value=(0.0, 3.0, False)),
+                mock.patch.object(auto_story.time, "sleep"),
+                mock.patch.object(auto_story.time, "time", side_effect=times),
+                redirect_stdout(buf),
+            ):
+                rc = auto_story.run_auto_story(max_minutes=1.0, max_no_progress_rounds=8)
+
+        self.assertEqual(rc, 0)
+        events = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
+        self.assertEqual([e for e in events if e.get("action") == "NO_PROGRESS_WALL_LOOP"], [])
+        self.assertEqual(len([e for e in events if e.get("action") == "RUN"]), rounds)
+        self.assertEqual(events[-1]["stop_reason"], "MAX_TIME")
 
 
 if __name__ == "__main__":

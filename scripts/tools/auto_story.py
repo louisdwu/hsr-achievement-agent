@@ -53,11 +53,20 @@ except Exception:
 
 DEBUG_OUT = ROOT_DIR / "cache" / "android" / "auto_story_stop.jpg"
 SKIP_LIST_PATH = ROOT_DIR / "cache" / "android" / "auto_story_skipped.json"
-# Left-side quest tracker & quest-list clipboard icon in 1280x720 Android gamepad mode
-QUEST_TRACKER_TAP = (120, 232)
+# Quest-list clipboard icon / close / skip taps in 1280x720 Android gamepad mode
 QUEST_LIST_ICON_TAP = (28, 158)
 QUEST_CLOSE_BTN_TAP = (1235, 42)
 ICON_SKIP_TAP = (972, 48)
+# Marker-loss recovery: never tap the quest tracker (opens the quest panel; A then teleports)
+MARKER_NEAR_DIST_PX = 40.0
+MARKER_ALIGNED_TOL_DEG = 25.0
+MAX_MARKER_PROBES = 3
+MARKER_PROBE_MS = 1000
+MAX_MARKER_WAIT_FRAMES = 2
+# Minimap edge-clamp band (~53-55px) while genuinely sprinting toward a far marker
+EDGE_CLAMP_DIST_PX = 50.0
+EDGE_CLAMP_MOVED_PX = 2.5
+EDGE_CLAMP_ALIGNED_TOL_DEG = 20.0
 QUEST_HEADERS_IGNORE = (
     "开拓任务", "开拓续闻", "冒险任务", "同行任务", "日常任务", "任务列表",
     "全部任务", "已追踪", "追踪中", "已完成", "推荐", "任务",
@@ -464,6 +473,19 @@ def run_auto_story(
     prev_ui_gray = None
     ui_static_streak = 0
     stop_reason = "MAX_TIME"
+    last_marker_deg: float | None = None
+    last_marker_dist_px: float | None = None
+    last_marker_aligned = False
+    marker_probe_streak = 0
+
+    def _reset_marker_tracking() -> None:
+        nonlocal no_marker_streak, marker_probe_streak
+        nonlocal last_marker_deg, last_marker_dist_px, last_marker_aligned
+        no_marker_streak = 0
+        marker_probe_streak = 0
+        last_marker_deg = None
+        last_marker_dist_px = None
+        last_marker_aligned = False
 
     print(json.dumps({
         "phase": "start",
@@ -494,7 +516,7 @@ def run_auto_story(
                 and_b.pad_reset()
                 act = _handle_combat(info["combat"], and_b)
                 stuck_streak = 0
-                no_marker_streak = 0
+                _reset_marker_tracking()
                 best_dist_px = None
                 no_progress_rounds = 0
                 print(json.dumps({"step": step_num, "state": state, "action": act}), flush=True)
@@ -520,7 +542,7 @@ def run_auto_story(
                     ui_static_streak = 0
                     prev_ui_gray = None
                     stuck_streak = 0
-                    no_marker_streak = 0
+                    _reset_marker_tracking()
                     best_dist_px = None
                     no_progress_rounds = 0
                     last_state = state
@@ -533,7 +555,7 @@ def run_auto_story(
                     last_state = "MINIGAME_2D"
                     break
                 stuck_streak = 0
-                no_marker_streak = 0
+                _reset_marker_tracking()
                 best_dist_px = None
                 no_progress_rounds = 0
                 print(json.dumps({"step": step_num, "state": state, "action": act}), flush=True)
@@ -554,6 +576,7 @@ def run_auto_story(
                     print(json.dumps({"step": step_num, "state": state, "action": "INTERACT_A", "f_text": f_txt}, ensure_ascii=False), flush=True)
                     time.sleep(0.9)
                     stuck_streak = 0
+                    _reset_marker_tracking()
                     best_dist_px = None
                     no_progress_rounds = 0
                     continue
@@ -563,39 +586,58 @@ def run_auto_story(
                 steer_streak = 0
                 no_marker_streak += 1
                 and_b.pad_reset()
-                if no_marker_streak == 2:
-                    # Tap left quest tracker to re-highlight/navigate quest
-                    and_b.tap(*QUEST_TRACKER_TAP)
-                    print(json.dumps({"step": step_num, "state": state, "action": "NO_MARKER_TAP_TRACKER", "streak": no_marker_streak}), flush=True)
-                    time.sleep(1.2)
+                # Occlusion near the target: last marker was close and we were facing it.
+                near_aligned = (
+                    last_marker_dist_px is not None
+                    and last_marker_dist_px <= MARKER_NEAR_DIST_PX
+                    and last_marker_aligned
+                )
+                if near_aligned and marker_probe_streak < MAX_MARKER_PROBES:
+                    # Short RB sprint along the current heading to get past furniture.
+                    # No screen tap: tapping the quest tracker opens the quest panel and
+                    # a later PRESS_A would hit 前往 and teleport the character away.
+                    marker_probe_streak += 1
+                    and_b.pad_set(lx=0, ly=-l_mag, rx=0, ry=0, buttons=rb_mask)
+                    time.sleep(MARKER_PROBE_MS / 1000.0)
+                    and_b.pad_reset()
+                    print(json.dumps({
+                        "step": step_num,
+                        "state": state,
+                        "action": "NO_MARKER_DASH_PROBE",
+                        "streak": no_marker_streak,
+                        "probe": marker_probe_streak,
+                        "run_ms": MARKER_PROBE_MS,
+                        "last_dist_px": last_marker_dist_px,
+                        "last_deg": last_marker_deg,
+                    }), flush=True)
                     continue
-                if no_marker_streak >= 4:
-                    if auto_next_quest and quests_switched < max_quest_switches:
-                        cur_title = _read_current_quest_title(im)
-                        sw = _switch_to_next_quest(and_b, skipped_quests, cur_title)
-                        print(json.dumps({"step": step_num, "state": state, "action": "SWITCH_QUEST", "prev": cur_title, **sw}, ensure_ascii=False), flush=True)
-                        if not sw.get("ok"):
-                            stop_reason = sw.get("reason", "ALL_QUESTS_EXHAUSTED")
-                            break
-                        quests_switched += 1
-                        no_marker_streak = 0
-                        stuck_streak = 0
-                        best_dist_px = None
-                        no_progress_rounds = 0
-                        continue
-                    stop_reason = "NO_QUEST_MARKER"
-                    break
-                # Brief forward probe or wait for quest icon refresh
-                time.sleep(0.8)
-                print(json.dumps({"step": step_num, "state": state, "action": "WAIT_MARKER", "streak": no_marker_streak}), flush=True)
-                continue
+                if not near_aligned and no_marker_streak <= MAX_MARKER_WAIT_FRAMES:
+                    # Wait 1-2 frames for the quest icon to refresh, without any tap.
+                    time.sleep(0.45)
+                    print(json.dumps({"step": step_num, "state": state, "action": "WAIT_MARKER", "streak": no_marker_streak}), flush=True)
+                    continue
+                stop_reason = "NO_QUEST_MARKER"
+                last_im = im
+                last_state = state
+                print(json.dumps({
+                    "step": step_num,
+                    "state": state,
+                    "action": "NO_QUEST_MARKER_STOP",
+                    "streak": no_marker_streak,
+                    "probes": marker_probe_streak,
+                }), flush=True)
+                break
 
-            no_marker_streak = 0
+            _reset_marker_tracking()
             use_cam = info["camera_deg"] >= 0 and info.get("camera_snr", 0.0) >= 4.0
             cam = info["camera_deg"] if use_cam else info["heading_deg"]
             src = "cam" if use_cam else "hdg"
             target_deg = q["deg"]
             err = angle_diff_deg(cam, target_deg) if cam >= 0 else 0.0
+            # Remember where/how the marker was last seen for the lost-marker recovery above.
+            last_marker_deg = target_deg
+            last_marker_dist_px = q["dist_px"]
+            last_marker_aligned = abs(err) <= MARKER_ALIGNED_TOL_DEG
 
             if abs(err) > 18.0 and steer_streak < 4:
                 steer_streak += 1
@@ -632,7 +674,7 @@ def run_auto_story(
                             last_im = im_after
                             break
                         quests_switched += 1
-                        no_marker_streak = 0
+                        _reset_marker_tracking()
                         stuck_streak = 0
                         best_dist_px = None
                         no_progress_rounds = 0
@@ -646,8 +688,13 @@ def run_auto_story(
 
             dist_px = q["dist_px"]
             if dist_px is not None:
-                if not possibly_stuck and dist_px >= 52.0 and moved_px is not None and moved_px >= 4.0:
-                    # Target marker is clamped at the minimap edge while we are genuinely sprinting forward.
+                if (
+                    dist_px >= EDGE_CLAMP_DIST_PX
+                    and moved_px is not None and moved_px >= EDGE_CLAMP_MOVED_PX
+                    and abs(err) <= EDGE_CLAMP_ALIGNED_TOL_DEG
+                ):
+                    # Marker is clamped at the minimap edge while we are genuinely
+                    # sprinting along it: normal long-distance travel, not a wall loop.
                     no_progress_rounds = 0
                 elif best_dist_px is None or dist_px < best_dist_px - 4.0:
                     best_dist_px = dist_px
