@@ -406,7 +406,10 @@ class _FakeTime:
 
 
 class TestQuestGotoRetry(unittest.TestCase):
-    """teleport_via_quest_goto retries the next gold candidate on a wrong panel."""
+    """teleport_via_quest_goto retries the next gold candidate on a wrong panel;
+    an edge diamond that merely re-centers the view is re-clicked at its new
+    position instead of pressing Esc (Esc with no panel open closes the map).
+    """
 
     def _runner(self):
         import numpy as np
@@ -427,18 +430,31 @@ class TestQuestGotoRetry(unittest.TestCase):
             "teleport_btn": None,
         }
         esc_pressed = []
+        clicks: list[tuple[int, int]] = []
 
         def read_side_effect(im):
             # Candidate 1 keeps opening the wrong panel no matter how long the
             # poll waits; after the Esc retry, candidate 2 shows the quest card.
             return good if esc_pressed else wrong
 
+        def cands_side_effect(im, player_xy=None):
+            # Initial detection returns both candidates; every re-detection
+            # after a click still sees the same blob where we clicked (the
+            # view did NOT re-center), so the loop falls through to Esc.
+            if not clicks:
+                return cands
+            lx, ly = clicks[-1]
+            return [{"x": lx, "y": ly, "area": 130, "dist": 0.0}]
+
+        def click_side_effect(x, y, **kwargs):
+            clicks.append((x, y))
+
         runner = self._runner()
         with mock.patch.object(tp, "time", _FakeTime()), \
              mock.patch.object(runner, "ensure_map_open", return_value={"submap_guess": ""}), \
              mock.patch.object(runner, "detect_player_marker", return_value=(100.0, 100.0)), \
-             mock.patch.object(runner, "_find_gold_quest_candidates", return_value=cands), \
-             mock.patch.object(runner, "click") as click, \
+             mock.patch.object(runner, "_find_gold_quest_candidates", side_effect=cands_side_effect), \
+             mock.patch.object(runner, "click", side_effect=click_side_effect), \
              mock.patch.object(runner, "key", side_effect=lambda *a, **k: esc_pressed.append(True)) as key, \
              mock.patch.object(runner, "read_right_panel", side_effect=read_side_effect), \
              mock.patch.object(runner, "_find_confirm_dialog", return_value=None), \
@@ -448,7 +464,87 @@ class TestQuestGotoRetry(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["quest_xy"], [500, 300])
         # candidate 1 + candidate 2 + the 前往 button = 3 clicks.
-        self.assertEqual(click.call_count, 3)
+        self.assertEqual(clicks, [(890, 450), (500, 300), (1177, 646)])
+        key.assert_called_once_with("esc", hold_ms=80, post_ms=450)
+
+    def test_edge_diamond_first_click_recenters_second_click_opens_card(self):
+        """r5/r6/r7 (2026-12-31): a diamond near the map-canvas edge (880,126)
+        only re-centers the view on first click — the diamond moves to
+        (507,355) and no quest card opens; clicking the NEW position opens the
+        card.  The old code pressed Esc on the poll timeout, which closed the
+        whole map and failed the entire flow.
+        """
+        wrong = {"titles": ["星轨航图"], "goto_btn": None, "stop_btn": None, "teleport_btn": None}
+        good = {
+            "titles": ["荒墟啊，可曾记旧日荣光"],
+            "goto_btn": {"cx": 1183, "cy": 647},
+            "goto_score": 0.9,
+            "stop_btn": {"cx": 1033, "cy": 648},
+            "teleport_btn": None,
+        }
+        initial = [{"x": 880, "y": 126, "area": 150, "dist": 60.0}]
+        moved = [{"x": 507, "y": 355, "area": 150, "dist": 10.0}]
+        clicks: list[tuple[int, int]] = []
+        runner = self._runner()
+
+        def read_side_effect(im):
+            # After the edge click the poll keeps seeing the stale submap list;
+            # once the re-centered diamond has been clicked, the card is up.
+            return good if len(clicks) >= 2 else wrong
+
+        def cands_side_effect(im, player_xy=None):
+            if not clicks:
+                return initial
+            return moved
+
+        with mock.patch.object(tp, "time", _FakeTime()), \
+             mock.patch.object(runner, "ensure_map_open", return_value={"submap_guess": ""}), \
+             mock.patch.object(runner, "detect_player_marker", return_value=(100.0, 100.0)), \
+             mock.patch.object(runner, "_find_gold_quest_candidates", side_effect=cands_side_effect), \
+             mock.patch.object(runner, "click", side_effect=lambda x, y, **k: clicks.append((x, y))), \
+             mock.patch.object(runner, "key") as key, \
+             mock.patch.object(runner, "read_right_panel", side_effect=read_side_effect), \
+             mock.patch.object(runner, "_find_confirm_dialog", return_value=None), \
+             mock.patch.object(runner, "wait_for_overworld_landing", return_value={"landed": True}):
+            res = runner.teleport_via_quest_goto(timeout_s=30.0)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["reason"], "OK")
+        # The recorded quest position is the re-centered diamond's NEW spot.
+        self.assertEqual(res["quest_xy"], [507, 355])
+        self.assertEqual(clicks, [(880, 126), (507, 355), (1183, 647)])
+        # No Esc anywhere: with no panel open it would have closed the map.
+        key.assert_not_called()
+
+    def test_reclick_budget_stops_ping_pong_at_four_clicks(self):
+        """Worst case: every re-detection claims the diamond moved again (the
+        moved check can never settle).  The ≤4-click budget must stop the
+        ping-pong and end in an explicit failure instead of looping forever."""
+        wrong = {"titles": [], "goto_btn": None, "stop_btn": None, "teleport_btn": None}
+        edge = {"x": 880, "y": 126, "area": 150, "dist": 60.0}
+        centre = {"x": 507, "y": 355, "area": 150, "dist": 10.0}
+        calls = {"n": 0}
+        runner = self._runner()
+
+        def cands_side_effect(im, player_xy=None):
+            calls["n"] += 1
+            return [edge if calls["n"] % 2 else centre]
+
+        with mock.patch.object(tp, "time", _FakeTime()), \
+             mock.patch.object(runner, "ensure_map_open", return_value={"submap_guess": ""}), \
+             mock.patch.object(runner, "detect_player_marker", return_value=(100.0, 100.0)), \
+             mock.patch.object(runner, "_find_gold_quest_candidates", side_effect=cands_side_effect), \
+             mock.patch.object(runner, "click") as click, \
+             mock.patch.object(runner, "key") as key, \
+             mock.patch.object(runner, "read_right_panel", return_value=wrong), \
+             mock.patch.object(runner, "_find_confirm_dialog", return_value=None), \
+             mock.patch.object(runner, "wait_for_overworld_landing", return_value={"landed": True}):
+            res = runner.teleport_via_quest_goto(timeout_s=30.0)
+
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "PANEL_NOT_QUEST")
+        # Exactly 4 map clicks (the budget), then one Esc before giving up.
+        self.assertEqual(click.call_count, 4)
         key.assert_called_once_with("esc", hold_ms=80, post_ms=450)
 
     def test_all_candidates_wrong_returns_failure(self):

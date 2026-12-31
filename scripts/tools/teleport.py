@@ -1725,7 +1725,14 @@ class TeleportRunner:
 
         If a clicked candidate opens a non-quest panel (PANEL_NOT_QUEST /
         PANEL_NO_GOTO_BUTTON / PANEL_IS_ANCHOR_NOT_QUEST), the panel is closed with
-        Esc and the next nearest gold candidate is tried (≤3 total).
+        Esc and the next nearest gold candidate is tried (≤3 candidates, ≤4 clicks).
+
+        Edge diamonds (2026-12-31 r5/r6/r7 frames): the FIRST click on a diamond
+        near the map-canvas edge only re-centers the view — the diamond MOVES to
+        the new centre (e.g. (880,126) -> (507,355) @720p) and no quest card
+        opens.  Esc with no panel open closes the whole map, so instead the
+        diamond is re-detected on the current frame and clicked at its NEW
+        position; Esc is only pressed when no candidate is visible any more.
 
         Never silently succeeds: every failure carries an explicit ``reason``.
         Returns ``{"ok", "quest_xy", "target_floor", "confirmed", "landing", "reason"}``.
@@ -1751,36 +1758,70 @@ class TeleportRunner:
             res["reason"] = "NO_GOLD_QUEST_DIAMOND"
             return res
 
-        # Click candidates nearest-first (≤3).  A gold candidate can be a wrong
-        # panel (a submap-list chevron, a challenge icon, ...); on a non-quest
-        # panel press B to close it and try the next candidate before failing.
+        # Click candidates nearest-first (≤3 candidates, ≤4 clicks total).  A
+        # gold candidate can be a wrong panel (a submap-list chevron, a
+        # challenge icon, ...); on a non-quest panel press Esc to close it and
+        # try the next candidate before failing.  EXCEPTION (edge diamonds,
+        # 2026-12-31 r5/r6/r7): the first click on a diamond near the canvas
+        # edge only re-centers the view — the diamond MOVES to the new centre
+        # and no card opens.  Esc with no panel open would close the whole
+        # map, so instead re-detect the diamond on the current frame and
+        # re-click it at its NEW position.
         goto = None
         panel = None
+        clicks_left = 4
         for idx, cand in enumerate(cands[:3]):
-            res["quest_xy"] = [cand["x"], cand["y"]]
-            self.log(
-                f"Gold quest diamond candidate #{idx + 1} at ({cand['x']}, {cand['y']}) "
-                f"area={cand['area']}; clicking it"
-            )
-            self.click(cand["x"], cand["y"], post_ms=550)
-            panel = self._poll_quest_panel(max_s=2.5, interval_s=0.5)
-            res["panel_titles"] = panel.get("titles") or []
-            res["target_floor"] = parse_floor_from_texts(res["panel_titles"])
-            goto = panel.get("goto_btn")
+            if clicks_left <= 0:
+                break
+            xy = (cand["x"], cand["y"])
+            res["quest_xy"] = [xy[0], xy[1]]
+            while True:
+                self.log(
+                    f"Gold quest diamond candidate #{idx + 1} at ({xy[0]}, {xy[1]}) "
+                    f"area={cand['area']}; clicking it (click budget left: {clicks_left})"
+                )
+                self.click(xy[0], xy[1], post_ms=550)
+                clicks_left -= 1
+                panel = self._poll_quest_panel(max_s=2.5, interval_s=0.5)
+                res["panel_titles"] = panel.get("titles") or []
+                res["target_floor"] = parse_floor_from_texts(res["panel_titles"])
+                goto = panel.get("goto_btn")
+                if goto is not None:
+                    break
+                # Distinguish wrong-panel flavours for easier RCA.
+                if panel.get("stop_btn") is not None:
+                    res["reason"] = "PANEL_NO_GOTO_BUTTON"
+                elif panel.get("teleport_btn") is not None:
+                    res["reason"] = "PANEL_IS_ANCHOR_NOT_QUEST"
+                else:
+                    res["reason"] = "PANEL_NOT_QUEST"
+                # The view may have re-centered (edge-diamond first click): the
+                # diamond now sits somewhere else on the map canvas.  Re-detect
+                # it (the player arrow is re-detected too — both moved with the
+                # view) and re-click the NEW position instead of pressing Esc.
+                re_player = self.detect_player_marker(self.grab_bgr())
+                re_cands = self._find_gold_quest_candidates(self.grab_pil(), player_xy=re_player)
+                moved = next(
+                    (c for c in re_cands
+                     if math.hypot(c["x"] - xy[0], c["y"] - xy[1]) > self.px(40)),
+                    None,
+                )
+                if moved is not None and clicks_left > 0:
+                    self.log(
+                        f"View re-centered, no quest card: diamond moved to "
+                        f"({moved['x']}, {moved['y']}); re-clicking it (no Esc)"
+                    )
+                    xy = (moved["x"], moved["y"])
+                    res["quest_xy"] = [xy[0], xy[1]]
+                    continue
+                self.log(f"Wrong panel ({res['reason']}); pressing Esc to close and trying the next candidate")
+                self.key("esc", hold_ms=80, post_ms=450)
+                break
             if goto is not None:
                 break
-            # Distinguish wrong-panel flavours for easier RCA.
-            if panel.get("stop_btn") is not None:
-                res["reason"] = "PANEL_NO_GOTO_BUTTON"
-            elif panel.get("teleport_btn") is not None:
-                res["reason"] = "PANEL_IS_ANCHOR_NOT_QUEST"
-            else:
-                res["reason"] = "PANEL_NOT_QUEST"
-            self.log(f"Wrong panel ({res['reason']}); pressing Esc to close and trying the next candidate")
-            self.key("esc", hold_ms=80, post_ms=450)
 
         if goto is None:
-            # All candidates opened a non-quest panel; res["reason"] holds the last flavour.
+            # All candidates failed; res["reason"] holds the last flavour.
             return res
 
         self.log(f"Clicking 前往 at ({goto['cx']}, {goto['cy']}) (score={panel.get('goto_score')})")
