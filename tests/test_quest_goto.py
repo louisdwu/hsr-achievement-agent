@@ -187,14 +187,164 @@ class TestGoldDiamondPanelExclusion(unittest.TestCase):
         gold = _hsv_bgr(25, 200, 220)
         # True map diamond (far from player).
         cv2.circle(canvas, (200, 200), 8, gold, -1)
-        # Gold row-indicator chevron inside the right panel (near the player).
-        cv2.circle(canvas, (890, 400), 8, gold, -1)
+        # The panel itself: dark selected submap row reaching the right screen
+        # edge (this is the signature _detect_submap_panel_left looks for), with
+        # a gold row-indicator chevron inside it (near the player).
+        cv2.rectangle(canvas, (870, 430), (1279, 470), (40, 40, 40), -1)
+        cv2.circle(canvas, (890, 450), 8, gold, -1)
 
         runner = tp.TeleportRunner(offline_bgr=canvas)
         dia = runner.find_gold_quest_diamond(runner.grab_pil(), player_xy=(800, 400))
         self.assertTrue(dia["found"])
         self.assertLess(abs(dia["x"] - 200), 10)
         self.assertLess(abs(dia["y"] - 200), 10)
+
+    def test_no_panel_signature_skips_exclusion(self):
+        # Without any panel structure the detector must return None (no stale
+        # fixed line), so map gold blobs stay eligible.
+        import numpy as np
+
+        canvas = np.full((720, 1280, 3), 235, dtype=np.uint8)
+        runner = tp.TeleportRunner(offline_bgr=canvas)
+        self.assertIsNone(runner._detect_submap_panel_left(runner.grab_pil()))
+
+
+@unittest.skipIf(CACHE_DIR is None, "real calibration screenshots not available")
+class TestSubmapPanelDynamicEdge(unittest.TestCase):
+    """Panel left-edge detection on real frames: the panel width varies with
+    content (f1.jpg rows expanded ~866 @720p vs w14.jpg collapsed ~949), so the
+    historical fixed line (862) killed the real diamond on w14 (RCA 2026-12-31).
+    """
+
+    def test_w14_collapsed_panel_edge_and_diamond_found(self):
+        import cv2
+
+        bgr = cv2.imread(str(CACHE_DIR / "w14.jpg"))
+        runner = tp.TeleportRunner(offline_bgr=bgr)
+        im = runner.grab_pil()
+        edge = runner._detect_submap_panel_left(im)
+        self.assertIsNotNone(edge)
+        self.assertLess(abs(edge - 949), 8)
+        player = runner.detect_player_marker(bgr)
+        cands = runner._find_gold_quest_candidates(im, player_xy=player)
+        hit = [c for c in cands if abs(c["x"] - 880) <= 5 and abs(c["y"] - 126) <= 5]
+        self.assertTrue(hit, f"w14 gold diamond (880,126) missing from candidates: {cands[:5]}")
+        dia = runner.find_gold_quest_diamond(im, player_xy=player)
+        self.assertTrue(dia["found"])
+        self.assertLess(abs(dia["x"] - 880), 6)
+        self.assertLess(abs(dia["y"] - 126), 6)
+
+    def test_f1_expanded_panel_excludes_chevron(self):
+        import cv2
+
+        bgr = cv2.imread(str(CACHE_DIR / "f1.jpg"))
+        runner = tp.TeleportRunner(offline_bgr=bgr)
+        im = runner.grab_pil()
+        edge = runner._detect_submap_panel_left(im)
+        self.assertIsNotNone(edge)
+        self.assertLess(abs(edge - 866), 8)
+        player = runner.detect_player_marker(bgr)
+        cands = runner._find_gold_quest_candidates(im, player_xy=player)
+        # The panel's gold row-indicator at (897,452) must be excluded...
+        leaked = [c for c in cands if abs(c["x"] - 897) <= 6 and abs(c["y"] - 452) <= 6]
+        self.assertFalse(leaked, f"f1 panel chevron (897,452) leaked into candidates: {cands[:5]}")
+        # ...while the true map diamond at (780,140) still wins.
+        dia = runner.find_gold_quest_diamond(im, player_xy=player)
+        self.assertTrue(dia["found"])
+        self.assertLess(abs(dia["x"] - 780), 10)
+        self.assertLess(abs(dia["y"] - 140), 10)
+
+    def test_hud_frame_has_no_panel(self):
+        import cv2
+
+        bgr = cv2.imread(str(CACHE_DIR / "w12.jpg"))
+        runner = tp.TeleportRunner(offline_bgr=bgr)
+        self.assertIsNone(runner._detect_submap_panel_left(runner.grab_pil()))
+
+
+@unittest.skipIf(CACHE_DIR is None, "real calibration screenshots not available")
+class TestPlayerMarkerMinimapExclusion(unittest.TestCase):
+    """On HUD frames the minimap's solid arrow (95,102)@720p used to win the
+    compactness race (2026-12-31 real failure: player_xy=[95,102]); the
+    minimap_box region must be excluded from the blue-blob mask.
+    """
+
+    def test_hud_minimap_arrow_never_returned(self):
+        import cv2
+
+        for name in ("w12", "w13"):
+            bgr = cv2.imread(str(CACHE_DIR / f"{name}.jpg"))
+            runner = tp.TeleportRunner(offline_bgr=bgr)
+            player = runner.detect_player_marker(bgr)
+            if player is None:
+                continue
+            self.assertFalse(
+                abs(player[0] - 95) <= 10 and abs(player[1] - 102) <= 10,
+                f"{name}: minimap arrow (95,102) still returned as player marker",
+            )
+
+    def test_map_open_player_marker_unchanged(self):
+        # On big-map frames the exclusion must not disturb the real marker.
+        import cv2
+
+        bgr = cv2.imread(str(CACHE_DIR / "f1.jpg"))
+        runner = tp.TeleportRunner(offline_bgr=bgr)
+        player = runner.detect_player_marker(bgr)
+        self.assertIsNotNone(player)
+        self.assertLess(abs(player[0] - 475), 10)
+        self.assertLess(abs(player[1] - 353), 15)
+
+
+class TestEnsureMapOpenCanvasVerify(unittest.TestCase):
+    """ensure_map_open must re-verify the map canvas before returning success:
+    header OCR alone had false positives on HUD frames (2026-12-31), and the
+    quest-goto flow then ran detect_player_marker on the minimap arrow.
+    """
+
+    def _runner(self):
+        import numpy as np
+        from PIL import Image
+
+        runner = tp.TeleportRunner(offline_bgr=np.full((720, 1280, 3), 235, dtype=np.uint8))
+        frame = Image.fromarray(np.full((720, 1280, 3), 235, dtype=np.uint8))
+        hdr = {"is_map": True, "is_starmap": False, "back_btn": None,
+               "tl_texts": ["导航"], "tr_texts": [], "submap_guess": ""}
+        return runner, frame, hdr
+
+    def test_canvas_ok_returns_without_keypress(self):
+        runner, frame, hdr = self._runner()
+        with mock.patch.object(runner, "grab_pil", return_value=frame), \
+             mock.patch.object(runner, "read_map_header", return_value=hdr), \
+             mock.patch.object(runner, "_dismiss_map_popups"), \
+             mock.patch.object(runner, "_map_canvas_open", return_value=True), \
+             mock.patch.object(runner, "key") as key:
+            out = runner.ensure_map_open()
+        self.assertTrue(out["is_map"])
+        key.assert_not_called()
+
+    def test_canvas_fail_retries_then_succeeds(self):
+        runner, frame, hdr = self._runner()
+        with mock.patch.object(runner, "grab_pil", return_value=frame), \
+             mock.patch.object(runner, "read_map_header", return_value=hdr), \
+             mock.patch.object(runner, "_dismiss_map_popups"), \
+             mock.patch.object(runner, "is_overworld", return_value=False), \
+             mock.patch.object(runner, "_map_canvas_open", side_effect=[False, True]), \
+             mock.patch.object(runner, "key") as key:
+            out = runner.ensure_map_open()
+        self.assertTrue(out["is_map"])
+        # The failed canvas check must not silently pass: an esc recovery press happens.
+        self.assertTrue(any("esc" in str(c.args[0]) for c in key.call_args_list))
+
+    def test_canvas_never_ok_raises(self):
+        runner, frame, hdr = self._runner()
+        with mock.patch.object(runner, "grab_pil", return_value=frame), \
+             mock.patch.object(runner, "read_map_header", return_value=hdr), \
+             mock.patch.object(runner, "_dismiss_map_popups"), \
+             mock.patch.object(runner, "is_overworld", return_value=False), \
+             mock.patch.object(runner, "_map_canvas_open", return_value=False), \
+             mock.patch.object(runner, "key"):
+            with self.assertRaisesRegex(RuntimeError, "ERR:CANNOT_OPEN_MAP"):
+                runner.ensure_map_open()
 
 
 class TestQuestGotoRetry(unittest.TestCase):

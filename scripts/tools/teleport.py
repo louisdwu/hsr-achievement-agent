@@ -657,6 +657,42 @@ class TeleportRunner:
             "submap_guess": submap_guess,
         }
 
+    #: Canvas-signature ROIs (2560x1440 reference): bottom zoom slider and the
+    #: bottom-right round buttons.  Both exist only on the real map canvas;
+    #: HUD frames are dark there, and modal dialogs dim them.
+    MAP_CANVAS_REGIONS_REF = [
+        (700, 1276, 1280, 1356, 0.20, 0.60),   # zoom slider: light, low-sat
+        (1640, 1264, 1850, 1360, 0.35, 0.30),  # home / planet round buttons
+    ]
+
+    def _map_canvas_open(self, im: Image.Image) -> bool:
+        """Re-verify the full 2D map canvas is really showing.
+
+        Header OCR alone produced false positives (ensure_map_open "succeeded"
+        on a HUD frame, then detect_player_marker ran on the minimap arrow).
+        This check looks at canvas-only signatures: the zoom slider and the
+        bottom-right round buttons are light, low-saturation UI on map frames,
+        while HUD frames are dark there and dialogs dim them.  A detected
+        floor-selector bar also counts (OCR signature, covers exotic map
+        themes); 星轨航图 planet view skips the check (different canvas).
+        """
+        hsv = cv2.cvtColor(np.array(im.convert("RGB")), cv2.COLOR_RGB2HSV)
+        s = hsv[:, :, 1].astype(float)
+        v = hsv[:, :, 2].astype(float)
+        for (x1, y1, x2, y2, need_light, max_sat) in self.MAP_CANVAS_REGIONS_REF:
+            rx1, ry1, rx2, ry2 = self.box(x1, y1, x2, y2)
+            rv, rs = v[ry1:ry2, rx1:rx2], s[ry1:ry2, rx1:rx2]
+            if rv.size == 0:
+                continue
+            if float((rv >= 180).mean()) >= need_light and float((rs >= 60).mean()) <= max_sat:
+                return True
+        try:
+            if self.detect_floors(im):
+                return True
+        except Exception:
+            pass
+        return False
+
     def ensure_map_open(self) -> dict[str, Any]:
         """Make sure the in-game Map (`M`) is open and clean (no blocking modal or 3D local room view)."""
         for attempt in range(4):
@@ -672,7 +708,16 @@ class TeleportRunner:
                     im = self.grab_pil()
                 # Close any lingering right-side detail card or confirmation popup
                 self._dismiss_map_popups(im)
-                return self.read_map_header(self.grab_pil())
+                im2 = self.grab_pil()
+                hdr2 = self.read_map_header(im2)
+                # Re-verify the map canvas is really open (header OCR had false
+                # positives on HUD frames).  On failure keep retrying; the map
+                # must never be assumed open for the quest-goto flow.
+                if hdr2["is_starmap"] or self._map_canvas_open(im2):
+                    return hdr2
+                self.log("Map header matched but canvas signature missing; treating as not open")
+                # Canvas missing: close whatever state this is, then reopen via M.
+                self.key("esc", hold_ms=80, post_ms=700)
 
             if self.is_overworld(im):
                 self.log(f"Overworld detected, pressing M (attempt {attempt + 1})")
@@ -686,6 +731,8 @@ class TeleportRunner:
         hdr = self.read_map_header(im)
         if not hdr["is_map"] and not hdr["is_starmap"]:
             raise RuntimeError(f"ERR:CANNOT_OPEN_MAP (tl={hdr['tl_texts']}, tr={hdr['tr_texts']})")
+        if not (hdr["is_starmap"] or self._map_canvas_open(im)):
+            raise RuntimeError("ERR:CANNOT_OPEN_MAP (header matched but canvas signature missing)")
         return hdr
 
     def _dismiss_map_popups(self, im: Image.Image):
@@ -1463,13 +1510,65 @@ class TeleportRunner:
             result["reason"] = "LANDING_NOT_CONFIRMED"
         return result
 
-    #: Reference-space x of the right-side submap list panel's left edge.  The
-    #: panel carries its own gold UI (row-indicator chevrons, quest-diamond
-    #: glyphs) that must never be mistaken for the map's quest diamond.
-    #: Measured on f1.jpg 2026-12-31: left edge ~865 @720p -> ~1730 reference;
-    #: 1724 (862 @720p) leaves a small safety margin while staying clear of the
-    #: real diamond (780 @720p on f1.jpg).
-    SUBMAP_PANEL_LEFT_REF = 1724
+    #: Vertical band (2560x1440 reference) in which the submap-list panel and
+    #: its selected row live; used by _detect_submap_panel_left.
+    SUBMAP_PANEL_BAND_REF = (260, 1290)
+    #: Horizontal margin (reference px) the selected dark row may fall short of
+    #: the right screen edge (screen-edge vignette interrupts the dark run).
+    SUBMAP_PANEL_RIGHT_MARGIN_REF = 70
+
+    def _detect_submap_panel_left(self, im: Image.Image) -> int | None:
+        """Detect the left edge (native px) of the right submap-list panel.
+
+        The panel width varies with its content (f1.jpg: ~866 @720p with rows
+        expanded vs w14.jpg: ~949 collapsed), so the historical fixed exclusion
+        line (862 @720p) killed the real quest diamond at (880,126) on w14.
+        Signature used here: the selected submap row is a dark bar whose left
+        end sits at the panel's left edge and which runs almost to the right
+        screen border.  Rows are accepted only when their longest dark run is
+        long enough and reaches the right margin; the strip right of the
+        candidate edge must be panel-like (predominantly light), which rejects
+        dark HUD scenes and dialogs that also contain long dark bars.
+
+        Returns the native x of the panel edge, or None when no panel is
+        detected (HUD frame, dialog overlay) - callers then skip the exclusion
+        instead of using a stale fixed line.
+        """
+        v = cv2.cvtColor(np.array(im.convert("RGB")), cv2.COLOR_RGB2HSV)[:, :, 2]
+        h_px, w_px = v.shape
+        y_top, y_bot = self.py(self.SUBMAP_PANEL_BAND_REF[0]), self.py(self.SUBMAP_PANEL_BAND_REF[1])
+        x_left = self.px(1280)
+        min_run = self.px(560)
+        right_margin = self.px(self.SUBMAP_PANEL_RIGHT_MARGIN_REF)
+        if y_bot - y_top < 20 or w_px - x_left < 60:
+            return None
+        band = (v[y_top:y_bot, x_left:] < 80).astype(np.uint8)
+        starts: list[int] = []
+        for row in band:
+            d = np.diff(np.concatenate(([0], row, [0])))
+            s_idx = np.flatnonzero(d == 1)
+            e_idx = np.flatnonzero(d == -1)
+            if s_idx.size == 0:
+                continue
+            lens = e_idx - s_idx
+            k = int(np.argmax(lens))
+            if lens[k] >= min_run and x_left + int(e_idx[k]) >= w_px - right_margin:
+                starts.append(x_left + int(s_idx[k]))
+        need_rows = max(8, int(18 * self.sy))
+        if len(starts) < need_rows:
+            return None
+        xs = np.asarray(starts)
+        x_edge = int(np.median(xs))
+        if x_edge < x_left or x_edge > w_px - self.px(120):
+            return None
+        # Cluster consistency: most accepted rows must agree on the edge.
+        if int(xs[np.abs(xs - x_edge) <= self.px(12)].size) < need_rows:
+            return None
+        # The strip right of the edge must look like panel rows (light bg).
+        strip = v[y_top:y_bot, min(w_px - 1, x_edge + self.px(20)): w_px - self.px(12)]
+        if strip.size == 0 or float((strip > 170).mean()) < 0.40:
+            return None
+        return x_edge
 
     def _find_gold_quest_candidates(
         self,
@@ -1497,11 +1596,16 @@ class TeleportRunner:
         except Exception:
             pass
         # Exclude the right-side submap list panel (its gold chevrons/diamond
-        # icons are UI, not the map quest marker).
-        panel_x = self.px(self.SUBMAP_PANEL_LEFT_REF)
-        pl = panel_x - x1
-        if 0 < pl < mask.shape[1]:
-            mask[:, pl:] = 0
+        # icons are UI, not the map quest marker).  The panel's left edge moves
+        # with its content (f1.jpg ~866 @720p vs w14.jpg ~949 collapsed), so it
+        # is detected per frame; when no panel is detected (HUD frame, dialog)
+        # no exclusion is applied rather than a stale fixed line.
+        panel_x = self._detect_submap_panel_left(im)
+        if panel_x is not None:
+            line = panel_x - self.px(16)
+            pl = line - x1
+            if 0 < pl < mask.shape[1]:
+                mask[:, pl:] = 0
         num, labels, stats, cents = cv2.connectedComponentsWithStats(mask, connectivity=8)
         min_area = max(24, int(80 * self.sx * self.sy))
         max_side = int(60 * self.sx) + 8
@@ -1681,6 +1785,18 @@ class TeleportRunner:
         # The realm-anchor (界域锚点) icon shares this hue band but is a HOLLOW
         # ring whose centre collapses to near-white, so it must be rejected below.
         mask = ((h >= 88) & (h <= 122) & (s >= 90) & (v >= 120)).astype(np.uint8)
+        # Exclude the HUD minimap area: on HUD frames (big map NOT open) the
+        # crop contains the minimap, whose solid player arrow (95,102)@720p is
+        # the most compact solid blue blob and wins the race (2026-12-31 real
+        # failure: player_xy=[95,102]).  Mirrors the gold-diamond detector's
+        # minimap exclusion.
+        try:
+            probe = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            mx1, my1, mx2, my2 = obs_mod._scaled_roi(probe, "minimap_box", (28, 42, 348, 362))
+            m = self.px(10)
+            mask[max(0, my1 - m - y1):max(0, my2 + m - y1), max(0, mx1 - m - x1):max(0, mx2 + m - x1)] = 0
+        except Exception:
+            pass
         num, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
         best = None
         for i in range(1, num):
