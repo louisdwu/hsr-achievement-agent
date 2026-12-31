@@ -779,5 +779,110 @@ class TestCrossFloorCheck(unittest.TestCase):
         self.assertIn("EXC", out["reason"])
 
 
+class TestInPlaceLanding(unittest.TestCase):
+    """A repeat teleport to the anchor the player already stands on moves the
+    position <5 px and the landing window expires on an unchanged scene:
+    that is success-in-place (OK_IN_PLACE), not LANDING_NOT_CONFIRMED
+    (2026-12-31 second quest-goto to the same anchor).
+    """
+
+    def _runner(self):
+        import numpy as np
+
+        return tp.TeleportRunner(offline_bgr=np.full((720, 1280, 3), 235, dtype=np.uint8))
+
+    def _good_panel(self):
+        return {
+            "titles": ["荒墟啊，可曾记旧日荣光"],
+            "goto_btn": {"cx": 1177, "cy": 646},
+            "goto_score": 0.9,
+            "stop_btn": {"cx": 1027, "cy": 647},
+            "teleport_btn": None,
+        }
+
+    def test_quest_goto_hud_motion_below_5px_is_in_place_success(self):
+        runner = self._runner()
+        with mock.patch.object(runner, "ensure_map_open", return_value={"submap_guess": ""}), \
+             mock.patch.object(runner, "detect_player_marker", return_value=(100.0, 100.0)), \
+             mock.patch.object(runner, "_find_gold_quest_candidates", return_value=[
+                 {"x": 507, "y": 355, "area": 150, "dist": 10.0},
+             ]), \
+             mock.patch.object(runner, "read_right_panel", return_value=self._good_panel()), \
+             mock.patch.object(runner, "click"), \
+             mock.patch.object(runner, "_find_confirm_dialog", return_value={"cx": 792, "cy": 448}), \
+             mock.patch.object(runner, "wait_for_overworld_landing",
+                               return_value={"landed": False, "wait_s": 8.0, "saw_loading": True}), \
+             mock.patch.object(runner, "read_map_header",
+                               return_value={"is_map": False, "is_starmap": False}), \
+             mock.patch.object(tp, "hud_minimap_motion_px", return_value=2.0):
+            res = runner.teleport_via_quest_goto(timeout_s=30.0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["reason"], "OK_IN_PLACE")
+        self.assertEqual(res["landing"]["in_place"], {"moved_px": 2.0, "how": "hud_minimap"})
+
+    def test_quest_goto_map_player_below_5px_is_in_place_success(self):
+        runner = self._runner()
+        # 1st call: flow player marker; 2nd call: in-place re-detection (map open).
+        with mock.patch.object(runner, "ensure_map_open", return_value={"submap_guess": ""}), \
+             mock.patch.object(runner, "detect_player_marker",
+                               side_effect=[(100.0, 100.0), (102.0, 101.0)]), \
+             mock.patch.object(runner, "_find_gold_quest_candidates", return_value=[
+                 {"x": 507, "y": 355, "area": 150, "dist": 10.0},
+             ]), \
+             mock.patch.object(runner, "read_right_panel", return_value=self._good_panel()), \
+             mock.patch.object(runner, "click"), \
+             mock.patch.object(runner, "_find_confirm_dialog", return_value={"cx": 792, "cy": 448}), \
+             mock.patch.object(runner, "wait_for_overworld_landing",
+                               return_value={"landed": False, "wait_s": 8.0, "saw_loading": True}), \
+             mock.patch.object(runner, "read_map_header",
+                               return_value={"is_map": True, "is_starmap": False}):
+            res = runner.teleport_via_quest_goto(timeout_s=30.0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["reason"], "OK_IN_PLACE")
+        self.assertEqual(res["landing"]["in_place"]["how"], "map_player")
+
+    def test_quest_goto_real_move_is_still_a_failure(self):
+        runner = self._runner()
+        with mock.patch.object(runner, "ensure_map_open", return_value={"submap_guess": ""}), \
+             mock.patch.object(runner, "detect_player_marker",
+                               side_effect=[(100.0, 100.0), (400.0, 400.0)]), \
+             mock.patch.object(runner, "_find_gold_quest_candidates", return_value=[
+                 {"x": 507, "y": 355, "area": 150, "dist": 10.0},
+             ]), \
+             mock.patch.object(runner, "read_right_panel", return_value=self._good_panel()), \
+             mock.patch.object(runner, "click"), \
+             mock.patch.object(runner, "_find_confirm_dialog", return_value={"cx": 792, "cy": 448}), \
+             mock.patch.object(runner, "wait_for_overworld_landing",
+                               return_value={"landed": False, "wait_s": 8.0, "saw_loading": True}), \
+             mock.patch.object(runner, "read_map_header",
+                               return_value={"is_map": True, "is_starmap": False}):
+            res = runner.teleport_via_quest_goto(timeout_s=30.0)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "LANDING_NOT_CONFIRMED")
+
+    def test_nearest_anchor_in_place_landing_is_success(self):
+        runner = self._runner()
+        with mock.patch.object(runner, "ensure_map_open", return_value={"submap_guess": ""}), \
+             mock.patch.object(runner, "detect_solid_white_anchors",
+                               return_value=[{"x": 600, "y": 300}]), \
+             mock.patch.object(runner, "detect_player_marker",
+                               side_effect=[(100.0, 100.0), (101.0, 100.0)]), \
+             mock.patch.object(runner, "click_and_inspect_candidate",
+                               return_value={"panel": {
+                                   "teleport_btn": {"cx": 2200, "cy": 1295},
+                                   "titles": ["悬锋城·界域锚点"],
+                                   "is_anchor": True,
+                               }}), \
+             mock.patch.object(runner, "click"), \
+             mock.patch.object(runner, "wait_for_overworld_landing",
+                               return_value={"landed": False, "wait_s": 16.0, "saw_loading": True}), \
+             mock.patch.object(runner, "read_map_header",
+                               return_value={"is_map": True, "is_starmap": False}):
+            res = runner.teleport_to_nearest_anchor(timeout_s=40.0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["reason"], "OK_IN_PLACE")
+        self.assertEqual(res["anchor"], "悬锋城·界域锚点")
+
+
 if __name__ == "__main__":
     unittest.main()

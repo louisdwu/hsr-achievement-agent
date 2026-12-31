@@ -75,6 +75,41 @@ CACHE_PATH = os.path.join(ROOT_DIR, "cache", "teleport_cache.json")
 ANCHOR_TPL_PATH = os.path.join(ROOT_DIR, "assets", "templates", "anchor_tpl.png")
 DEBUG_IMG_PATH = os.path.join(ROOT_DIR, "cache", "observe", "teleport_debug.jpg")
 
+#: Position change (minimap px) below which a teleport is considered to have
+#: resolved in place (2026-12-31: repeat quest-goto to the anchor the player
+#: already stands on moves the character <5 px and the landing window expires).
+IN_PLACE_MOVED_PX = 5.0
+
+
+def hud_minimap_motion_px(im_a: Image.Image, im_b: Image.Image) -> float | None:
+    """Phase-correlate the HUD minimap between two frames (pure, no disk cache).
+
+    Mirrors ``observe.compute_minimap_motion``'s preprocessing (same minimap
+    ROI, 160x160 crop, high-pass filter) but compares two explicit frames so a
+    teleport can be bracketed.  Returns the moved distance in minimap px, or
+    None when the minimap is unreadable in either frame or the correlation is
+    too weak (camera rotated / scene changed).  Never raises.
+    """
+    try:
+        _, iou_a = obs_mod.detect_minimap_heading(im_a)
+        _, iou_b = obs_mod.detect_minimap_heading(im_b)
+        if iou_a < 0.45 or iou_b < 0.45:
+            return None
+        crops = []
+        for im in (im_a, im_b):
+            mx1, my1, mx2, my2 = obs_mod._scaled_roi(im, "minimap_box", (28, 42, 348, 362))
+            g = np.array(
+                im.crop((mx1, my1, mx2, my2)).resize((160, 160), Image.BILINEAR).convert("L"),
+                dtype=np.float32,
+            )
+            crops.append(g - cv2.GaussianBlur(g, (0, 0), 5.0))
+        (dx, dy), response = cv2.phaseCorrelate(crops[0], crops[1])
+        if response < 0.12:
+            return None
+        return float(math.hypot(dx, dy))
+    except Exception:
+        return None
+
 # ---------------------------------------------------------------------------
 # Backend adapters (capture + input)
 #
@@ -1422,6 +1457,37 @@ class TeleportRunner:
                 saw_loading = True
         return {"landed": False, "wait_s": round(time.time() - t0, 2), "saw_loading": saw_loading}
 
+    def _in_place_confirmed(self, pre_player_xy, pre_im) -> dict[str, Any] | None:
+        """Decide whether a failed teleport actually resolved in place.
+
+        A repeat teleport to the anchor the player already stands on moves the
+        character <IN_PLACE_MOVED_PX px and the landing window expires without a
+        fresh loading screen (2026-12-31: second quest-goto to the same anchor).
+        That is success-in-place, not LANDING_NOT_CONFIRMED.  Either check
+        confirms it:
+          - the big map is still open: blue player marker vs ``pre_player_xy``;
+          - the overworld HUD is visible: phase-correlate the minimap against
+            ``pre_im`` (the HUD frame captured before the map was opened).
+        Returns ``{"moved_px", "how"}`` or None.  Never raises.
+        """
+        try:
+            im_now = self.grab_pil()
+            hdr = self.read_map_header(im_now)
+            if hdr.get("is_map") or hdr.get("is_starmap"):
+                xy = self.detect_player_marker(self.grab_bgr())
+                if pre_player_xy and xy:
+                    moved = float(math.hypot(xy[0] - pre_player_xy[0], xy[1] - pre_player_xy[1]))
+                    if moved < IN_PLACE_MOVED_PX:
+                        return {"moved_px": round(moved, 1), "how": "map_player"}
+                return None
+            if pre_im is not None:
+                moved = hud_minimap_motion_px(pre_im, im_now)
+                if moved is not None and moved < IN_PLACE_MOVED_PX:
+                    return {"moved_px": round(moved, 1), "how": "hud_minimap"}
+        except Exception:
+            return None
+        return None
+
     # --- Main Public Flows ---
 
     def list_visible_anchors(self) -> dict[str, Any]:
@@ -1471,6 +1537,8 @@ class TeleportRunner:
         """
         t_start = time.time()
         result: dict[str, Any] = {"ok": False, "anchor": None, "floor": floor or ""}
+        # HUD frame before the map opens: bracket for the in-place landing check.
+        pre_im = self.grab_pil()
 
         hdr = self.ensure_map_open()
         result["submap"] = hdr.get("submap_guess") or ""
@@ -1544,7 +1612,15 @@ class TeleportRunner:
         result["landing"] = landing
         result["elapsed_s"] = round(time.time() - t_start, 2)
         if not result["ok"]:
-            result["reason"] = "LANDING_NOT_CONFIRMED"
+            in_place = self._in_place_confirmed(result.get("player_xy"), pre_im)
+            if in_place:
+                # Already standing on this anchor: position barely moved and no
+                # fresh loading screen — success-in-place, not a failure.
+                result["ok"] = True
+                result["reason"] = "OK_IN_PLACE"
+                result["landing"]["in_place"] = in_place
+            else:
+                result["reason"] = "LANDING_NOT_CONFIRMED"
         return result
 
     #: Vertical band (2560x1440 reference) in which the submap-list panel and
@@ -1746,6 +1822,8 @@ class TeleportRunner:
             "reason": "UNKNOWN",
         }
         deadline = t_start + max(10.0, float(timeout_s))
+        # HUD frame before the map opens: bracket for the in-place landing check.
+        pre_im = self.grab_pil()
 
         hdr = self.ensure_map_open()
         res["submap"] = hdr.get("submap_guess") or ""
@@ -1846,6 +1924,16 @@ class TeleportRunner:
             res["reason"] = "CONFIRM_DIALOG_NOT_FOUND"
         else:
             res["reason"] = "LANDING_NOT_CONFIRMED"
+        if not res["ok"]:
+            in_place = self._in_place_confirmed(res.get("player_xy"), pre_im)
+            if in_place:
+                # Repeat teleport to the anchor we already stand on: position
+                # barely moved (<5 px) and the landing window expired on an
+                # unchanged scene — success-in-place, not a failure
+                # (2026-12-31 LANDING_NOT_CONFIRMED evidence).
+                res["ok"] = True
+                res["reason"] = "OK_IN_PLACE"
+                res["landing"]["in_place"] = in_place
         return res
 
     def detect_player_marker(self, bgr: np.ndarray) -> tuple[float, float] | None:

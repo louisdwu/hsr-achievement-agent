@@ -82,6 +82,20 @@ PLAN_SNAP_RADIUS = 24
 # How far (screen px) the quest marker may drift on the minimap before the route
 # is recomputed.  Planning costs CPU, so small marker jitter must not re-trigger it.
 PLAN_REPLAN_MOVE_PX = 3.0
+# Repeated NO_PATH while the quest marker sits pinned to the minimap rim (grey
+# stair blocks make the goal unreachable, 2026-12-31 tower staircase): keep
+# walking the last heading and re-plan only every NO_PATH_REPLAN_ROUNDS rounds.
+NO_PATH_REPLAN_ROUNDS = 6
+# A target heading that flips >90 deg against last round's heading is planning
+# jitter (path candidates alternate between rounds, 2026-12-31 ±160 deg swings):
+# keep the previous heading for up to HEADING_HOLD_ROUNDS rounds instead of
+# whipping the camera around.
+HEADING_HYSTERESIS_DEG = 90.0
+HEADING_HOLD_ROUNDS = 2
+# Repeat-recovery guard: a quest-goto teleport that succeeded <60 s ago with the
+# player having moved <5 px since would only teleport to the same anchor again.
+QGOTO_REPEAT_WINDOW_S = 60.0
+QGOTO_REPEAT_MOVED_PX = 5.0
 QUEST_HEADERS_IGNORE = (
     "开拓任务", "开拓续闻", "冒险任务", "同行任务", "日常任务", "任务列表",
     "全部任务", "已追踪", "追踪中", "已完成", "推荐", "任务",
@@ -599,6 +613,47 @@ def _read_map_context(and_b) -> dict[str, Any]:
     return out
 
 
+#: Last successful quest-goto recovery teleport (time + HUD frame).  A repeat
+#: trigger <60 s later with the player barely moved since would only teleport to
+#: the same anchor again (2026-12-31 LANDING_NOT_CONFIRMED loop), so the
+#: recovery chain skips straight to the anchor escape hatch instead.
+_QGOTO_LAST_OK: dict[str, Any] = {"ts": 0.0, "im": None}
+
+
+def _note_quest_goto_success(and_b) -> None:
+    """Remember the last successful quest-goto teleport (time + HUD frame)."""
+    try:
+        _QGOTO_LAST_OK["ts"] = time.time()
+        _QGOTO_LAST_OK["im"] = and_b.capture_pil_image()
+    except Exception:
+        pass
+
+
+def _skip_repeat_quest_goto(and_b) -> dict[str, Any] | None:
+    """Return skip info when repeating quest-goto right now cannot move the player.
+
+    Conditions: the last successful quest-goto happened <QGOTO_REPEAT_WINDOW_S s
+    ago AND the player moved <QGOTO_REPEAT_MOVED_PX px since (HUD minimap phase
+    correlation).  Returns ``{"age_s", "moved_px"}`` or None.  Never raises.
+    """
+    last = _QGOTO_LAST_OK
+    if last.get("im") is None:
+        return None
+    age = time.time() - float(last.get("ts") or 0.0)
+    if age > QGOTO_REPEAT_WINDOW_S:
+        return None
+    try:
+        import teleport as tp
+
+        moved = tp.hud_minimap_motion_px(last["im"], and_b.capture_pil_image())
+        moved_f = float(moved) if moved is not None else None
+    except Exception:
+        return None
+    if moved_f is not None and moved_f < QGOTO_REPEAT_MOVED_PX:
+        return {"age_s": round(age, 1), "moved_px": round(moved_f, 1)}
+    return None
+
+
 def _recover_via_quest_goto(and_b, state: str, step_num: int) -> dict[str, Any]:
     """Teleport to the tracked quest via the map gold diamond (前往 flow).
 
@@ -617,6 +672,8 @@ def _recover_via_quest_goto(and_b, state: str, step_num: int) -> dict[str, Any]:
     result["reason"] = res.get("reason") or ("OK" if result["ok"] else "QUEST_GOTO_FAILED")
     result["quest_xy"] = res.get("quest_xy")
     result["target_floor"] = res.get("target_floor")
+    if result["ok"]:
+        _note_quest_goto_success(and_b)
     print(json.dumps({
         "step": step_num,
         "state": state,
@@ -695,31 +752,47 @@ def _recover_via_anchor(and_b, state: str, step_num: int) -> dict[str, Any]:
         return result
 
     # --- Step 1: quest-goto (cross-floor capable, quest-accurate) ---
-    try:
-        qres = tp.teleport_via_quest_goto(backend="android_scrcpy")
-    except Exception as exc:
-        qres = {"ok": False, "reason": f"QUEST_GOTO_EXC:{exc}"}
-    q_attempt = {"strategy": "quest_goto", "ok": bool(qres.get("ok")), "reason": qres.get("reason") or ""}
-    result["attempts"].append(q_attempt)
-    if q_attempt["ok"]:
-        result.update(
-            ok=True,
-            strategy="quest_goto",
-            quest_xy=qres.get("quest_xy"),
-            target_floor=qres.get("target_floor"),
-            floor=qres.get("target_floor"),
-            reason="OK",
-        )
+    # Skip a repeat quest-goto that cannot move the player: the last successful
+    # teleport happened <60 s ago and the player has barely moved since (<5 px),
+    # so the same teleport would only hit the same anchor again (2026-12-31
+    # LANDING_NOT_CONFIRMED).  Try the anchor escape hatch instead.
+    skip = _skip_repeat_quest_goto(and_b)
+    q_attempt: dict[str, Any] | None = None
+    if skip:
         print(json.dumps({
             "step": step_num,
             "state": state,
-            "action": "RECOVER_TELEPORT",
-            "strategy": "quest_goto",
-            "quest_xy": result["quest_xy"],
-            "floor": result["floor"],
-            "reason": "OK",
+            "action": "RECOVER_QGOTO_SKIP",
+            "age_s": skip["age_s"],
+            "moved_px": skip["moved_px"],
         }, ensure_ascii=False), flush=True)
-        return result
+    else:
+        try:
+            qres = tp.teleport_via_quest_goto(backend="android_scrcpy")
+        except Exception as exc:
+            qres = {"ok": False, "reason": f"QUEST_GOTO_EXC:{exc}"}
+        q_attempt = {"strategy": "quest_goto", "ok": bool(qres.get("ok")), "reason": qres.get("reason") or ""}
+        result["attempts"].append(q_attempt)
+        if q_attempt["ok"]:
+            _note_quest_goto_success(and_b)
+            result.update(
+                ok=True,
+                strategy="quest_goto",
+                quest_xy=qres.get("quest_xy"),
+                target_floor=qres.get("target_floor"),
+                floor=qres.get("target_floor"),
+                reason="OK",
+            )
+            print(json.dumps({
+                "step": step_num,
+                "state": state,
+                "action": "RECOVER_TELEPORT",
+                "strategy": "quest_goto",
+                "quest_xy": result["quest_xy"],
+                "floor": result["floor"],
+                "reason": "OK",
+            }, ensure_ascii=False), flush=True)
+            return result
 
     # --- Step 2: nearest realm anchor (historical path) ---
     try:
@@ -742,7 +815,7 @@ def _recover_via_anchor(and_b, state: str, step_num: int) -> dict[str, Any]:
         "anchor": result["anchor"],
         "floor": result["floor"],
         "submap": result.get("submap"),
-        "quest_goto_reason": q_attempt["reason"],
+        "quest_goto_reason": q_attempt["reason"] if q_attempt else "SKIPPED_RECENT_TELEPORT",
         "reason": result["reason"],
         "attempts": result["attempts"],
     }, ensure_ascii=False), flush=True)
@@ -832,6 +905,9 @@ def run_auto_story(
     current_submap = ""
     plan_cache: dict[str, Any] | None = None
     plan_cache_marker: tuple[float, float] | None = None
+    last_nav_heading: float | None = None
+    no_path_hold = 0
+    heading_hold = 0
 
     def _note_recovery_failure() -> bool:
         """Record one failed recovery and arm the post-fuse key guard.
@@ -854,12 +930,16 @@ def run_auto_story(
 
     def _reset_nav_trackers() -> None:
         nonlocal stuck_streak, best_dist_px, no_progress_rounds, steer_streak, plan_cache, plan_cache_marker
+        nonlocal last_nav_heading, no_path_hold, heading_hold
         stuck_streak = 0
         best_dist_px = None
         no_progress_rounds = 0
         steer_streak = 0
         plan_cache = None
         plan_cache_marker = None
+        last_nav_heading = None
+        no_path_hold = 0
+        heading_hold = 0
         _reset_marker_tracking()
 
     def _resync_after_teleport() -> None:
@@ -1114,6 +1194,7 @@ def run_auto_story(
             # recomputed when the marker has actually moved (or after a sprint,
             # which invalidates the cache).
             plan = None
+            hold_heading = False
             if enable_planner:
                 center = q.get("center")
                 marker_key = (float(center[0]), float(center[1])) if center else None
@@ -1126,10 +1207,23 @@ def run_auto_story(
                         marker_key[1] - plan_cache_marker[1],
                     ) > PLAN_REPLAN_MOVE_PX
                 )
-                if stale:
+                if no_path_hold > 0 and last_nav_heading is not None:
+                    # Edge-clamped target (repeated NO_PATH, 2026-12-31 rim
+                    # diamond over grey stair blocks): keep walking the last
+                    # heading and re-plan at a low rate instead of every round.
+                    no_path_hold -= 1
+                    hold_heading = True
+                elif stale:
                     plan = _plan_next_leg(im, q)
                     plan_cache = plan
                     plan_cache_marker = marker_key
+                    if (
+                        not plan.get("ok")
+                        and plan.get("reason") == "NO_PATH"
+                        and last_nav_heading is not None
+                    ):
+                        no_path_hold = NO_PATH_REPLAN_ROUNDS - 1
+                        hold_heading = True
                 else:
                     plan = plan_cache
 
@@ -1137,6 +1231,19 @@ def run_auto_story(
                 target_deg = float(plan["heading"])
                 run_ms = int(plan["slice_ms"])
                 nav_src = "plan"
+            elif hold_heading:
+                # Hold the previous heading: the target is clamped on the rim
+                # and no route exists right now (NO_PATH).
+                target_deg = float(last_nav_heading)
+                run_ms = 900
+                nav_src = "plan"
+                print(json.dumps({
+                    "step": step_num,
+                    "state": state,
+                    "action": "NO_PATH_HOLD",
+                    "heading": target_deg,
+                    "hold_rounds": no_path_hold + 1,
+                }), flush=True)
             else:
                 # Planner unavailable / no geometry -> fall back to the plain
                 # "walk straight at the marker" behaviour (never abort the run).
@@ -1151,11 +1258,34 @@ def run_auto_story(
                         "reason": plan.get("reason"),
                     }), flush=True)
 
+            # Heading hysteresis: a target that flips >90 deg against last
+            # round's heading is planning jitter (path candidates alternate /
+            # rim marker swings, 2026-12-31 ±160 deg per-round flips) — keep
+            # the old heading for a couple of rounds instead of reversing.
+            if (
+                heading_hold > 0
+                and last_nav_heading is not None
+                and abs(angle_diff_deg(target_deg, last_nav_heading)) > HEADING_HYSTERESIS_DEG
+            ):
+                print(json.dumps({
+                    "step": step_num,
+                    "state": state,
+                    "action": "HEADING_HOLD",
+                    "kept": last_nav_heading,
+                    "rejected": target_deg,
+                    "remaining": heading_hold - 1,
+                }), flush=True)
+                target_deg = float(last_nav_heading)
+                heading_hold -= 1
+            else:
+                heading_hold = HEADING_HOLD_ROUNDS
+
             err = angle_diff_deg(cam, target_deg) if cam >= 0 else 0.0
             # Remember where/how the marker was last seen for the lost-marker recovery above.
             last_marker_deg = target_deg
             last_marker_dist_px = q["dist_px"]
             last_marker_aligned = abs(err) <= MARKER_ALIGNED_TOL_DEG
+            last_nav_heading = target_deg
 
             if abs(err) > 18.0 and steer_streak < 4:
                 steer_streak += 1

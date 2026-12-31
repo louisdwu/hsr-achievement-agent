@@ -419,8 +419,100 @@ def _clock(step: float = 2.0):
     return _next
 
 
+class TestNoPathHoldAndHeadingHysteresis(unittest.TestCase):
+    """Sixth-round fixes (2026-12-31 real-device evidence):
+
+    - a rim-clamped target (repeated NO_PATH over grey stair blocks) must keep
+      the last heading and re-plan at a low rate, not spin every round;
+    - a target heading that flips >90 deg against last round's heading is
+      planning jitter and must be held for a couple of rounds (±160 deg
+      per-round swings made the character rub in place).
+    """
+
+    def _run(self, plan_side_effect, frame):
+        import io
+        from contextlib import redirect_stdout
+
+        fake_im = mock.MagicMock()
+        fake_and = _FakeBackend(im=fake_im)
+        fake_backends = types.ModuleType("backends")
+        fake_backends.android_scrcpy = fake_and
+        buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"HSR_BACKEND": "android_scrcpy"}),
+            mock.patch.dict(sys.modules, {"backends": fake_backends, "backends.android_scrcpy": fake_and}),
+            mock.patch.object(auto_story, "classify_state", side_effect=lambda *a, **k: frame),
+            mock.patch.object(auto_story, "_plan_next_leg", side_effect=plan_side_effect) as m_plan,
+            mock.patch.object(auto_story.obs_mod, "detect_minimap_heading", return_value=(90.0, 0.8)),
+            mock.patch.object(auto_story.obs_mod, "compute_minimap_motion", return_value=(0.0, 6.0, False)),
+            mock.patch.object(auto_story.time, "sleep"),
+            mock.patch.object(auto_story.time, "time", side_effect=_clock()),
+            redirect_stdout(buf),
+        ):
+            auto_story.run_auto_story(max_minutes=1.0, steer_mode="left_stick", max_stall_rounds=99)
+        events = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
+        return events, m_plan
+
+    # dist_px 56 keeps the clamped-edge fast-travel guard happy (no wall loop).
+    FRAME = {
+        "state": "OPEN_WORLD",
+        "heading_deg": 90.0,
+        "heading_iou": 0.8,
+        "camera_deg": 90.0,
+        "camera_snr": 10.0,
+        "has_f_prompt": False,
+        "quest": {"found": True, "deg": 90.0, "dist_px": 56.0, "center": [120.0, 90.0]},
+    }
+
+    def test_no_path_holds_last_heading_and_replans_at_low_rate(self):
+        calls = {"n": 0}
+
+        def plan_side_effect(im, q):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"ok": True, "reason": "PLANNED", "heading": 90.0, "slice_ms": 900}
+            return {"ok": False, "reason": "NO_PATH", "heading": None, "slice_ms": None}
+
+        events, m_plan = self._run(plan_side_effect, self.FRAME)
+        runs = [e for e in events if e.get("action") == "RUN"]
+        holds = [e for e in events if e.get("action") == "NO_PATH_HOLD"]
+        self.assertTrue(holds, "expected NO_PATH_HOLD events while the rim target is unreachable")
+        self.assertEqual(holds[0]["heading"], 90.0)
+        # Every sprint follows the held/planned heading — never the direct dash.
+        self.assertTrue(runs)
+        self.assertEqual({e["nav"] for e in runs}, {"plan"})
+        self.assertEqual([e for e in events if e.get("action") == "PLAN_FALLBACK"], [])
+        # Re-planning is throttled: far fewer plan calls than sprint rounds.
+        self.assertGreaterEqual(m_plan.call_count, 2)
+        self.assertLess(m_plan.call_count, len(runs))
+
+    def test_heading_flip_over_90_deg_is_held_then_accepted(self):
+        calls = {"n": 0}
+
+        def plan_side_effect(im, q):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"ok": True, "reason": "PLANNED", "heading": 90.0, "slice_ms": 900}
+            return {"ok": True, "reason": "PLANNED", "heading": 270.0, "slice_ms": 900}
+
+        events, _ = self._run(plan_side_effect, self.FRAME)
+        holds = [e for e in events if e.get("action") == "HEADING_HOLD"]
+        self.assertEqual(len(holds), 2)
+        self.assertEqual(holds[0]["kept"], 90.0)
+        self.assertEqual(holds[0]["rejected"], 270.0)
+        # After the hold budget is exhausted the reversal is accepted: the
+        # camera is steered onto 270 deg.
+        steers = [e for e in events if e.get("action") == "STEER"]
+        self.assertTrue(steers)
+        self.assertEqual(steers[0]["target"], 270.0)
+
+
 class TestTeleportRecovery(unittest.TestCase):
     """(5) Stuck -> teleport to an anchor -> retry, with a retry cap."""
+
+    def setUp(self):
+        # The repeat-quest-goto guard is module state; keep tests independent.
+        auto_story._QGOTO_LAST_OK.update({"ts": 0.0, "im": None})
 
     def test_recover_via_anchor_reports_success(self):
         with mock.patch.object(auto_story, "steer_probe", steer_probe):
@@ -547,6 +639,83 @@ class TestTeleportRecovery(unittest.TestCase):
         self.assertEqual(m_rec.call_count, 3)
         events = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
         self.assertEqual(events[-1]["stop_reason"], "RECOVERY_EXHAUSTED")
+
+
+    def test_repeat_quest_goto_skipped_when_player_has_not_moved(self):
+        """A quest-goto that succeeded <60 s ago with the player barely moved
+        (<5 px) would only teleport to the same anchor again — skip straight
+        to the anchor escape hatch (2026-12-31 LANDING_NOT_CONFIRMED loop)."""
+        import time as _time
+
+        auto_story._QGOTO_LAST_OK.update({"ts": _time.time() - 10.0, "im": object()})
+        try:
+            with mock.patch.dict(sys.modules, {"teleport": mock.MagicMock()}):
+                import teleport as fake_tp
+
+                fake_tp.hud_minimap_motion_px.return_value = 2.0
+                fake_tp.teleport_to_nearest_anchor.return_value = {
+                    "ok": True, "anchor": "A", "floor": "-1层",
+                }
+                res = auto_story._recover_via_anchor(_FakeBackend(), "OPEN_WORLD", 7)
+            self.assertTrue(res["ok"])
+            self.assertEqual([a["strategy"] for a in res["attempts"]], ["anchor"])
+            fake_tp.teleport_via_quest_goto.assert_not_called()
+            fake_tp.teleport_to_nearest_anchor.assert_called_once()
+        finally:
+            auto_story._QGOTO_LAST_OK.update({"ts": 0.0, "im": None})
+
+    def test_repeat_quest_goto_not_skipped_when_player_moved(self):
+        """A big position change since the last teleport means a fresh
+        quest-goto can still make progress — it must run."""
+        import time as _time
+
+        auto_story._QGOTO_LAST_OK.update({"ts": _time.time() - 10.0, "im": object()})
+        try:
+            with mock.patch.dict(sys.modules, {"teleport": mock.MagicMock()}):
+                import teleport as fake_tp
+
+                fake_tp.hud_minimap_motion_px.return_value = 240.0
+                fake_tp.teleport_via_quest_goto.return_value = {
+                    "ok": False, "reason": "LANDING_NOT_CONFIRMED",
+                }
+                fake_tp.teleport_to_nearest_anchor.return_value = {"ok": False, "reason": "NO_ANCHOR"}
+                res = auto_story._recover_via_anchor(_FakeBackend(), "OPEN_WORLD", 7)
+            self.assertFalse(res["ok"])
+            fake_tp.teleport_via_quest_goto.assert_called_once()
+            self.assertEqual([a["strategy"] for a in res["attempts"]], ["quest_goto", "anchor"])
+        finally:
+            auto_story._QGOTO_LAST_OK.update({"ts": 0.0, "im": None})
+
+    def test_repeat_quest_goto_not_skipped_after_window(self):
+        """Past the 60 s window the guard expires and quest-goto runs again."""
+        import time as _time
+
+        auto_story._QGOTO_LAST_OK.update({"ts": _time.time() - 120.0, "im": object()})
+        try:
+            with mock.patch.dict(sys.modules, {"teleport": mock.MagicMock()}):
+                import teleport as fake_tp
+
+                fake_tp.teleport_via_quest_goto.return_value = {"ok": False, "reason": "X"}
+                fake_tp.teleport_to_nearest_anchor.return_value = {"ok": False, "reason": "NO_ANCHOR"}
+                auto_story._recover_via_anchor(_FakeBackend(), "OPEN_WORLD", 7)
+            fake_tp.teleport_via_quest_goto.assert_called_once()
+        finally:
+            auto_story._QGOTO_LAST_OK.update({"ts": 0.0, "im": None})
+
+    def test_quest_goto_success_records_repeat_guard_state(self):
+        """A successful quest-goto teleport must arm the repeat guard."""
+        with mock.patch.dict(sys.modules, {"teleport": mock.MagicMock()}):
+            import teleport as fake_tp
+
+            fake_tp.teleport_via_quest_goto.return_value = {
+                "ok": True, "quest_xy": [559, 343], "target_floor": "1层", "reason": "OK",
+            }
+            fb = _FakeBackend(im=mock.MagicMock())
+            res = auto_story._recover_via_quest_goto(fb, "OPEN_WORLD", 3)
+        self.assertTrue(res["ok"])
+        self.assertGreater(auto_story._QGOTO_LAST_OK["ts"], 0.0)
+        self.assertIsNotNone(auto_story._QGOTO_LAST_OK["im"])
+        auto_story._QGOTO_LAST_OK.update({"ts": 0.0, "im": None})
 
 
 if __name__ == "__main__":
