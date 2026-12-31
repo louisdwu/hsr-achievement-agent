@@ -727,13 +727,26 @@ class TeleportRunner:
                 self.log(f"Unknown UI state, pressing {'m' if attempt == 0 else 'esc'} (attempt {attempt + 1})")
                 self.key("m" if attempt == 0 else "esc", hold_ms=80, post_ms=700)
 
-        im = self.grab_pil()
-        hdr = self.read_map_header(im)
-        if not hdr["is_map"] and not hdr["is_starmap"]:
-            raise RuntimeError(f"ERR:CANNOT_OPEN_MAP (tl={hdr['tl_texts']}, tr={hdr['tr_texts']})")
-        if not (hdr["is_starmap"] or self._map_canvas_open(im)):
-            raise RuntimeError("ERR:CANNOT_OPEN_MAP (header matched but canvas signature missing)")
-        return hdr
+        # The last key press may still be playing the map-open animation: the
+        # header OCR can read almost nothing yet (2026-12-31 real failure: it
+        # read only '9' while the map was still sliding in -> false
+        # ERR:CANNOT_OPEN_MAP even though the map opened right after, q7.jpg).
+        # Grab up to two final frames ~800ms apart; either one passing both the
+        # header check and the canvas re-verify counts as open.
+        last_hdr: dict[str, Any] | None = None
+        last_reason = "unknown"
+        for final in range(2):
+            if final:
+                time.sleep(0.8)
+            im = self.grab_pil()
+            last_hdr = self.read_map_header(im)
+            if last_hdr["is_map"] or last_hdr["is_starmap"]:
+                if last_hdr["is_starmap"] or self._map_canvas_open(im):
+                    return last_hdr
+                last_reason = "header matched but canvas signature missing"
+            else:
+                last_reason = f"tl={last_hdr['tl_texts']}, tr={last_hdr['tr_texts']}"
+        raise RuntimeError(f"ERR:CANNOT_OPEN_MAP ({last_reason})")
 
     def _dismiss_map_popups(self, im: Image.Image):
         """Dismiss '是否传送至附近' confirmation or an already-open right detail card."""
@@ -1154,6 +1167,30 @@ class TeleportRunner:
             "stop_btn": stop_btn,
             "stop_score": stop_sc,
         }
+
+    def _poll_quest_panel(
+        self,
+        max_s: float = 2.5,
+        interval_s: float = 0.5,
+    ) -> dict[str, Any]:
+        """Poll read_right_panel until the quest card's 前往 button shows up.
+
+        Clicking the gold quest diamond switches the right panel from the
+        submap list to the quest detail card, and that switch can take well
+        over 550ms on real devices (2026-12-31 E2E: a single read at
+        post_ms=550 still saw the stale 星轨航图 subdomain list -> false
+        PANEL_NOT_QUEST -> the esc retry closed the whole map).  Poll instead:
+        the first frame the quest card (goto_btn) is on, return it; when the
+        deadline passes without it, return the last (stale/wrong) panel and
+        let the caller classify it.
+        """
+        deadline = time.monotonic() + max_s
+        panel: dict[str, Any] = {}
+        while True:
+            panel = self.read_right_panel(self.grab_pil())
+            if panel.get("goto_btn") is not None or time.monotonic() >= deadline:
+                return panel
+            time.sleep(interval_s)
 
     def click_and_inspect_candidate(
         self,
@@ -1688,7 +1725,7 @@ class TeleportRunner:
 
         If a clicked candidate opens a non-quest panel (PANEL_NOT_QUEST /
         PANEL_NO_GOTO_BUTTON / PANEL_IS_ANCHOR_NOT_QUEST), the panel is closed with
-        B and the next nearest gold candidate is tried (≤3 total).
+        Esc and the next nearest gold candidate is tried (≤3 total).
 
         Never silently succeeds: every failure carries an explicit ``reason``.
         Returns ``{"ok", "quest_xy", "target_floor", "confirmed", "landing", "reason"}``.
@@ -1726,7 +1763,7 @@ class TeleportRunner:
                 f"area={cand['area']}; clicking it"
             )
             self.click(cand["x"], cand["y"], post_ms=550)
-            panel = self.read_right_panel(self.grab_pil())
+            panel = self._poll_quest_panel(max_s=2.5, interval_s=0.5)
             res["panel_titles"] = panel.get("titles") or []
             res["target_floor"] = parse_floor_from_texts(res["panel_titles"])
             goto = panel.get("goto_btn")
@@ -1739,7 +1776,7 @@ class TeleportRunner:
                 res["reason"] = "PANEL_IS_ANCHOR_NOT_QUEST"
             else:
                 res["reason"] = "PANEL_NOT_QUEST"
-            self.log(f"Wrong panel ({res['reason']}); pressing B to close and trying the next candidate")
+            self.log(f"Wrong panel ({res['reason']}); pressing Esc to close and trying the next candidate")
             self.key("esc", hold_ms=80, post_ms=450)
 
         if goto is None:

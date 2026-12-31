@@ -342,9 +342,67 @@ class TestEnsureMapOpenCanvasVerify(unittest.TestCase):
              mock.patch.object(runner, "_dismiss_map_popups"), \
              mock.patch.object(runner, "is_overworld", return_value=False), \
              mock.patch.object(runner, "_map_canvas_open", return_value=False), \
+             mock.patch.object(tp.time, "sleep"), \
              mock.patch.object(runner, "key"):
             with self.assertRaisesRegex(RuntimeError, "ERR:CANNOT_OPEN_MAP"):
                 runner.ensure_map_open()
+
+    def test_final_frame_recovers_after_map_animation(self):
+        # 2026-12-31 E2E: the last M press was still animating the map open;
+        # the first final frame's header OCR read only '9' -> false
+        # ERR:CANNOT_OPEN_MAP even though the map opened right after (q7.jpg).
+        # A second final frame ~800ms later must save the call.
+        runner, frame, hdr = self._runner()
+        not_map = {"is_map": False, "is_starmap": False, "back_btn": None,
+                   "tl_texts": ["9"], "tr_texts": [], "submap_guess": ""}
+        with mock.patch.object(runner, "grab_pil", return_value=frame), \
+             mock.patch.object(runner, "read_map_header",
+                               side_effect=[not_map] * 4 + [not_map, hdr]), \
+             mock.patch.object(runner, "is_overworld", return_value=True), \
+             mock.patch.object(runner, "_map_canvas_open", return_value=True), \
+             mock.patch.object(tp.time, "sleep") as sleep_mock, \
+             mock.patch.object(runner, "key") as key:
+            out = runner.ensure_map_open()
+        self.assertTrue(out["is_map"])
+        # The loop pressed M repeatedly (map never matched during the loop)...
+        self.assertTrue(all("m" in str(c.args[0]) for c in key.call_args_list))
+        # ...and exactly one settle sleep separates the two final frames.
+        sleep_mock.assert_called_once_with(0.8)
+
+    def test_final_canvas_only_frame_recovers(self):
+        # Header matches on both final frames but the canvas signature only
+        # appears on the second one (map still sliding in).
+        runner, frame, hdr = self._runner()
+        with mock.patch.object(runner, "grab_pil", return_value=frame), \
+             mock.patch.object(runner, "read_map_header", return_value=hdr), \
+             mock.patch.object(runner, "_dismiss_map_popups"), \
+             mock.patch.object(runner, "is_overworld", return_value=False), \
+             mock.patch.object(runner, "_map_canvas_open",
+                               side_effect=[False] * 4 + [False, True]), \
+             mock.patch.object(tp.time, "sleep") as sleep_mock, \
+             mock.patch.object(runner, "key"):
+            out = runner.ensure_map_open()
+        self.assertTrue(out["is_map"])
+        sleep_mock.assert_called_once_with(0.8)
+
+
+class _FakeTime:
+    """Deterministic clock for polling tests: sleep advances both time() and monotonic()."""
+
+    def __init__(self):
+        self.t = 1000.0
+
+    def time(self):
+        return self.t
+
+    def monotonic(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+    def strftime(self, fmt):
+        return "00:00:00"
 
 
 class TestQuestGotoRetry(unittest.TestCase):
@@ -360,23 +418,29 @@ class TestQuestGotoRetry(unittest.TestCase):
             {"x": 890, "y": 450, "area": 130, "dist": 90.0},
             {"x": 500, "y": 300, "area": 150, "dist": 150.0},
         ]
-        panels = iter([
-            {"titles": ["纷争荒墟"], "goto_btn": None, "stop_btn": None, "teleport_btn": None},
-            {
-                "titles": ["荒墟啊，可曾记旧日荣光"],
-                "goto_btn": {"cx": 1177, "cy": 646},
-                "goto_score": 0.9,
-                "stop_btn": {"cx": 1027, "cy": 647},
-                "teleport_btn": None,
-            },
-        ])
+        wrong = {"titles": ["纷争荒墟"], "goto_btn": None, "stop_btn": None, "teleport_btn": None}
+        good = {
+            "titles": ["荒墟啊，可曾记旧日荣光"],
+            "goto_btn": {"cx": 1177, "cy": 646},
+            "goto_score": 0.9,
+            "stop_btn": {"cx": 1027, "cy": 647},
+            "teleport_btn": None,
+        }
+        esc_pressed = []
+
+        def read_side_effect(im):
+            # Candidate 1 keeps opening the wrong panel no matter how long the
+            # poll waits; after the Esc retry, candidate 2 shows the quest card.
+            return good if esc_pressed else wrong
+
         runner = self._runner()
-        with mock.patch.object(runner, "ensure_map_open", return_value={"submap_guess": ""}), \
+        with mock.patch.object(tp, "time", _FakeTime()), \
+             mock.patch.object(runner, "ensure_map_open", return_value={"submap_guess": ""}), \
              mock.patch.object(runner, "detect_player_marker", return_value=(100.0, 100.0)), \
              mock.patch.object(runner, "_find_gold_quest_candidates", return_value=cands), \
              mock.patch.object(runner, "click") as click, \
-             mock.patch.object(runner, "key") as key, \
-             mock.patch.object(runner, "read_right_panel", side_effect=lambda im: next(panels)), \
+             mock.patch.object(runner, "key", side_effect=lambda *a, **k: esc_pressed.append(True)) as key, \
+             mock.patch.object(runner, "read_right_panel", side_effect=read_side_effect), \
              mock.patch.object(runner, "_find_confirm_dialog", return_value=None), \
              mock.patch.object(runner, "wait_for_overworld_landing", return_value={"landed": True}):
             res = runner.teleport_via_quest_goto(timeout_s=30.0)
@@ -390,7 +454,8 @@ class TestQuestGotoRetry(unittest.TestCase):
     def test_all_candidates_wrong_returns_failure(self):
         cands = [{"x": 890, "y": 450, "area": 130, "dist": 90.0}] * 3
         runner = self._runner()
-        with mock.patch.object(runner, "ensure_map_open", return_value={"submap_guess": ""}), \
+        with mock.patch.object(tp, "time", _FakeTime()), \
+             mock.patch.object(runner, "ensure_map_open", return_value={"submap_guess": ""}), \
              mock.patch.object(runner, "detect_player_marker", return_value=(100.0, 100.0)), \
              mock.patch.object(runner, "_find_gold_quest_candidates", return_value=cands), \
              mock.patch.object(runner, "click"), \
@@ -403,6 +468,85 @@ class TestQuestGotoRetry(unittest.TestCase):
 
         self.assertFalse(res["ok"])
         self.assertEqual(res["reason"], "PANEL_NOT_QUEST")
+
+
+class TestQuestPanelPolling(unittest.TestCase):
+    """_poll_quest_panel re-reads the right panel for <=2.5s after clicking the
+    gold quest diamond: the submap-list -> quest-card switch can take >550ms on
+    real devices (2026-12-31 E2E: the single read saw the stale 星轨航图
+    subdomain list -> false PANEL_NOT_QUEST -> the Esc retry closed the map).
+    """
+
+    WRONG = {
+        "titles": ["星轨航图"], "is_anchor": False,
+        "goto_btn": None, "goto_score": 0.0,
+        "stop_btn": None, "stop_score": 0.0,
+        "teleport_btn": None, "btn_texts": ["星轨航图"],
+    }
+    GOOD = dict(WRONG,
+                titles=["荒墟啊，可曾记旧日荣光"],
+                goto_btn={"cx": 1177, "cy": 646}, goto_score=0.9,
+                stop_btn={"cx": 1027, "cy": 647}, stop_score=0.9,
+                btn_texts=["前往", "停止追踪"])
+
+    def _runner(self):
+        import numpy as np
+
+        return tp.TeleportRunner(offline_bgr=np.full((720, 1280, 3), 235, dtype=np.uint8))
+
+    def test_poll_returns_quest_card_as_soon_as_goto_appears(self):
+        runner = self._runner()
+        panels = iter([dict(self.WRONG), self.GOOD])
+        ft = _FakeTime()
+        with mock.patch.object(tp, "time", ft), \
+             mock.patch.object(runner, "grab_pil", return_value=object()), \
+             mock.patch.object(runner, "read_right_panel", side_effect=lambda im: next(panels)):
+            panel = runner._poll_quest_panel(max_s=2.5, interval_s=0.5)
+        self.assertIsNotNone(panel.get("goto_btn"))
+        self.assertEqual(panel["titles"], ["荒墟啊，可曾记旧日荣光"])
+        # Exactly one 0.5s poll elapsed before the quest card appeared.
+        self.assertEqual(ft.t, 1000.0 + 0.5)
+
+    def test_poll_timeout_returns_stale_panel(self):
+        runner = self._runner()
+        reads = []
+        ft = _FakeTime()
+        with mock.patch.object(tp, "time", ft), \
+             mock.patch.object(runner, "grab_pil", return_value=object()), \
+             mock.patch.object(runner, "read_right_panel",
+                               side_effect=lambda im: reads.append(1) or dict(self.WRONG)):
+            panel = runner._poll_quest_panel(max_s=2.5, interval_s=0.5)
+        self.assertIsNone(panel.get("goto_btn"))
+        # Reads at t=0 .. 2.5s in 0.5s steps -> 6 reads, 5 sleeps.
+        self.assertEqual(len(reads), 6)
+        self.assertEqual(ft.t, 1000.0 + 2.5)
+
+    def test_panel_switching_to_quest_card_during_poll_succeeds(self):
+        # The automated-run failure mode: frame 1 right after the click still
+        # shows the stale panel; the next poll frame shows the quest card.
+        cands = [{"x": 880, "y": 125, "area": 150, "dist": 50.0}]
+        runner = self._runner()
+        reads = {"n": 0}
+
+        def read_side_effect(im):
+            reads["n"] += 1
+            return dict(self.WRONG) if reads["n"] == 1 else self.GOOD
+
+        with mock.patch.object(tp, "time", _FakeTime()), \
+             mock.patch.object(runner, "ensure_map_open", return_value={"submap_guess": ""}), \
+             mock.patch.object(runner, "detect_player_marker", return_value=(100.0, 100.0)), \
+             mock.patch.object(runner, "_find_gold_quest_candidates", return_value=cands), \
+             mock.patch.object(runner, "click"), \
+             mock.patch.object(runner, "key") as key, \
+             mock.patch.object(runner, "read_right_panel", side_effect=read_side_effect), \
+             mock.patch.object(runner, "_find_confirm_dialog", return_value=None), \
+             mock.patch.object(runner, "wait_for_overworld_landing", return_value={"landed": True}):
+            res = runner.teleport_via_quest_goto(timeout_s=30.0)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["quest_xy"], [880, 125])
+        # No Esc: the stale first frame was waited out, not treated as failure.
+        key.assert_not_called()
 
 
 @unittest.skipIf(CACHE_DIR is None, "real calibration screenshots not available")
