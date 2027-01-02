@@ -1497,7 +1497,7 @@ class TestPCAutoStoryTransientCaptureRetry(unittest.TestCase):
     def test_non_transient_pc_bridge_error_is_not_retried(self):
         fake = mock.MagicMock()
         fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
-        fake.capture_pil_image.side_effect = pas.pcb.PCBridgeError("window is not foreground")
+        fake.capture_pil_image.side_effect = pas.pcb.PCBridgeError("connection reset")
         with tempfile.TemporaryDirectory() as td:
             args = types.SimpleNamespace(
                 max_steps=2,
@@ -1513,7 +1513,7 @@ class TestPCAutoStoryTransientCaptureRetry(unittest.TestCase):
                 mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
                 mock.patch("sys.stdout"),
             ):
-                with self.assertRaisesRegex(pas.pcb.PCBridgeError, "not foreground"):
+                with self.assertRaisesRegex(pas.pcb.PCBridgeError, "connection reset"):
                     pas.run_loop(args, client=fake)
         self.assertEqual(fake.capture_pil_image.call_count, 1)
         sleep_mock.assert_not_called()
@@ -1931,6 +1931,456 @@ class TestPCAutoStoryScreenQuestDiamond(unittest.TestCase):
         self.assertLess(nudge, 0.0)
         self.assertGreaterEqual(nudge, -pas.SCREEN_DIAMOND_ASSIST_MAX_TURN_DEG)
         self.assertTrue(any("+sd_assist" in e["action"] for e in emitted_close if e.get("kind") == "step"))
+
+
+class TestPCAutoStoryForegroundWait(unittest.TestCase):
+    @staticmethod
+    def _ui_info() -> dict:
+        return {
+            "state": "ui_or_dialogue",
+            "size": [1920, 1080],
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+            "photo": {"found": False},
+            "phone": {"found": False},
+            "puzzle": {"found": False},
+        }
+
+    def test_is_foreground_error_matching(self):
+        self.assertTrue(pas._is_foreground_error(pas.pcb.PCBridgeError("target is not foreground; focus it manually")))
+        self.assertTrue(pas._is_foreground_error(pas.pcb.PCBridgeError("Windows refused explicit target focus")))
+        self.assertFalse(pas._is_foreground_error(pas.pcb.PCBridgeError("empty/black/flat capture")))
+        self.assertFalse(pas._is_foreground_error(pas.pcb.PCBridgeError("connection reset")))
+        self.assertFalse(pas._is_foreground_error(RuntimeError("target is not foreground")))
+
+    def test_run_loop_waits_for_foreground_and_resumes_without_inputs_or_stall(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        frame = Image.new("RGB", (1920, 1080), color=(40, 60, 80))
+        fake.capture_pil_image.side_effect = [
+            pas.pcb.PCBridgeError("target is not foreground; focus it manually"),
+            frame,
+        ]
+        # Startup focus succeeds; recovery focus fails once then succeeds.
+        fake.focus.side_effect = [
+            {"ok": True},
+            pas.pcb.PCBridgeError("Windows refused explicit target focus; focus the game manually"),
+            {"ok": True},
+        ]
+        emitted: list[dict] = []
+        clock = {"t": 0.0}
+
+        def fake_mono() -> float:
+            return clock["t"]
+
+        def fake_sleep(dt: float) -> None:
+            clock["t"] += float(dt)
+
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            state_file = pathlib.Path(td) / "story_state.json"
+            args = pas.build_parser().parse_args([
+                "--max-steps", "2",
+                "--interval-s", "0",
+                "--foreground-wait-s", "30",
+                "--stop-file", str(stop_file),
+                "--state-file", str(state_file),
+            ])
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=self._ui_info()),
+                mock.patch.object(pas.time, "monotonic", side_effect=fake_mono),
+                mock.patch.object(pas.time, "sleep", side_effect=fake_sleep),
+                mock.patch.object(pas, "_emit", side_effect=emitted.append),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+            ):
+                rc = pas.run_loop(args, client=fake)
+            data = json.loads(stop_file.read_text(encoding="utf-8"))
+        self.assertEqual(rc, 0)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["reason"], "max-steps")
+        self.assertEqual(data["stall_streak"], 0)
+        self.assertEqual(data["ui_stuck"], 0)
+        # Only the recovered step 1 pressed f; zero inputs sent while waiting foreground.
+        self.assertEqual([c.args[0] for c in fake.key_hold.call_args_list], ["f"])
+        note_names = [c.args[0] for c in fake.note.call_args_list if c.args]
+        self.assertIn("waiting_foreground", note_names)
+        self.assertIn("foreground_recovered", note_names)
+
+    def test_run_loop_foreground_wait_timeout_stops_cleanly(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        fake.capture_pil_image.side_effect = pas.pcb.PCBridgeError("target is not foreground; focus it manually")
+        fake.focus.side_effect = pas.pcb.PCBridgeError("Windows refused explicit target focus")
+        clock = {"t": 0.0}
+
+        def fake_mono() -> float:
+            return clock["t"]
+
+        def fake_sleep(dt: float) -> None:
+            clock["t"] += float(dt)
+
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            args = pas.build_parser().parse_args([
+                "--max-steps", "5",
+                "--interval-s", "0",
+                "--foreground-wait-s", "5",
+                "--stop-file", str(stop_file),
+            ])
+            with (
+                mock.patch.object(pas.time, "monotonic", side_effect=fake_mono),
+                mock.patch.object(pas.time, "sleep", side_effect=fake_sleep),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(args, client=fake)
+            data = json.loads(stop_file.read_text(encoding="utf-8"))
+        self.assertEqual(rc, 0)
+        self.assertFalse(data["ok"])
+        self.assertTrue(data["reason"].startswith("foreground-timeout:"))
+        self.assertEqual(data["steps_run"], 0)
+        fake.key_hold.assert_not_called()
+        fake.click_at.assert_not_called()
+        note_names = [c.args[0] for c in fake.note.call_args_list if c.args]
+        self.assertIn("foreground_wait_timeout", note_names)
+
+
+class TestPCAutoStoryPhoneMenu(unittest.TestCase):
+    @staticmethod
+    def _textured_frame() -> Image.Image:
+        arr = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+        arr[:, 1240:1830] = 55
+        arr[220:960:80, 1280:1800] = 210
+        arr[260:940:80, 1280:1780] = 175
+        arr[240:540, 1300:1500] = 190
+        return Image.fromarray(arr)
+
+    def test_detect_phone_menu_combo_and_negatives(self):
+        im = self._textured_frame()
+        hit_ocr = mock.MagicMock(
+            return_value=(
+                [
+                    ([[0, 0], [80, 0], [80, 20], [0, 20]], "开拓等级 60", 0.96),
+                    ([[0, 30], [80, 30], [80, 50], [0, 50]], "无名勋礼", 0.93),
+                    ([[0, 60], [80, 60], [80, 80], [0, 80]], "游戏工具", 0.95),
+                ],
+                0.01,
+            )
+        )
+        with mock.patch.object(pas.obs_mod, "_get_ocr", return_value=hit_ocr):
+            res = pas.detect_phone_menu(im)
+        self.assertTrue(res["found"])
+        self.assertGreaterEqual(res["hit_count"], 3)
+        self.assertIn("开拓等级", res["matched"])
+        self.assertIn("无名勋礼", res["matched"])
+
+        # Single keyword hit must NOT trigger phone_menu
+        single_ocr = mock.MagicMock(
+            return_value=([([[0, 0], [80, 0], [80, 20], [0, 20]], "委托", 0.96)], 0.01)
+        )
+        with mock.patch.object(pas.obs_mod, "_get_ocr", return_value=single_ocr):
+            self.assertFalse(pas.detect_phone_menu(im)["found"])
+
+        # Flat frame skipped without OCR
+        ocr_guard = mock.MagicMock()
+        with mock.patch.object(pas.obs_mod, "_get_ocr", return_value=ocr_guard):
+            self.assertFalse(pas.detect_phone_menu(Image.new("RGB", (1920, 1080), color=(20, 20, 20)))["found"])
+        ocr_guard.assert_not_called()
+
+        # OCR failure never raises
+        with mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=RuntimeError("ocr down")):
+            self.assertFalse(pas.detect_phone_menu(im)["found"])
+
+    def test_classify_pc_state_checks_phone_menu_only_in_fallback(self):
+        im = self._textured_frame()
+        phone_hit = {"found": True, "matched": ["开拓等级", "游戏工具"], "hit_count": 2, "score": 0.95}
+        with (
+            mock.patch.object(pas.obs_mod, "detect_minimap_heading", return_value=(-1.0, 0.0)),
+            mock.patch.object(pas.obs_mod, "detect_combat_state", return_value={"in_combat": False}),
+            mock.patch.object(pas.obs_mod, "detect_f_prompt", return_value=(False, 0.0)),
+            mock.patch.object(pas, "detect_skip_confirm_dialog", return_value={"found": False}),
+            mock.patch.object(pas, "detect_skip_button", return_value={"found": False}),
+            mock.patch.object(pas, "detect_photo_success_popup", return_value={"found": False, "text": "", "score": 0.0, "click_xy": [1862, 44]}),
+            mock.patch.object(pas, "detect_phone_menu", return_value=phone_hit) as phone_mock,
+            mock.patch.object(pas, "detect_puzzle_ui") as puzzle_mock,
+        ):
+            st = pas.classify_pc_state(im)
+        self.assertEqual(st["state"], "phone_menu")
+        phone_mock.assert_called_once()
+        puzzle_mock.assert_not_called()
+
+        # World frame must NOT call phone menu or puzzle OCR
+        with (
+            mock.patch.object(pas.obs_mod, "detect_minimap_heading", return_value=(90.0, 0.9)),
+            mock.patch.object(pas.obs_mod, "detect_minimap_camera", return_value=(90.0, 8.0)),
+            mock.patch.object(pas.obs_mod, "detect_combat_state", return_value={"in_combat": False}),
+            mock.patch.object(pas.obs_mod, "detect_f_prompt", return_value=(False, 0.0)),
+            mock.patch.object(pas, "detect_skip_confirm_dialog", return_value={"found": False}),
+            mock.patch.object(pas, "detect_skip_button", return_value={"found": False}),
+            mock.patch.object(pas, "detect_phone_menu") as phone_mock2,
+            mock.patch.object(pas, "detect_puzzle_ui") as puzzle_mock2,
+        ):
+            st2 = pas.classify_pc_state(im)
+        self.assertEqual(st2["state"], "world")
+        phone_mock2.assert_not_called()
+        puzzle_mock2.assert_not_called()
+
+    def test_run_loop_closes_phone_menu_once_then_escalates_even_with_breathing_delta(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        fake.capture_pil_image.return_value = self._textured_frame()
+        phone_state = {
+            "state": "phone_menu",
+            "size": [1920, 1080],
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+            "photo": {"found": False, "text": "", "score": 0.0, "click_xy": [1862, 44]},
+            "phone": {"found": True, "matched": ["开拓等级", "游戏工具"], "hit_count": 2, "score": 0.95},
+            "puzzle": {"found": False, "label": "", "matched": [], "score": 0.0},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            args = pas.build_parser().parse_args([
+                "--max-steps", "12",
+                "--interval-s", "0",
+                "--no-focus",
+                "--stop-file", str(stop_file),
+            ])
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=phone_state),
+                mock.patch.object(pas, "_frame_delta", return_value=2.2),  # idle breathing delta
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(args, client=fake)
+            data = json.loads(stop_file.read_text(encoding="utf-8"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["reason"], "ui-stuck-limit")
+        close_notes = [c for c in fake.note.call_args_list if c.args and c.args[0] == "close_phone_menu"]
+        self.assertEqual(len(close_notes), 1)
+        keys = [c.args[0] for c in fake.key_hold.call_args_list]
+        # 1x close_phone_menu (esc) + 3x press_f_advance + 4x press_esc_unstick before break at ui_stuck==8
+        self.assertEqual(keys, ["esc", "f", "f", "f", "esc", "esc", "esc", "esc"])
+
+
+class TestPCAutoStoryPuzzleUI(unittest.TestCase):
+    @staticmethod
+    def _textured_frame() -> Image.Image:
+        arr = np.full((1080, 1920, 3), 25, dtype=np.uint8)
+        arr[20:100, 1520:1840] = 200
+        arr[880:990, 30:220] = 200
+        arr[850:960, 620:1300] = 210
+        arr[100:260, 40:500] = 190
+        return Image.fromarray(arr)
+
+    def test_detect_puzzle_ui_janus_rules_reset_and_rejects_noise(self):
+        im = self._textured_frame()
+
+        # Bottom-center exact Janus prompt
+        with mock.patch.object(
+            pas,
+            "_ocr_roi_items",
+            side_effect=lambda _im, roi, **_kw: [("旋转视角，找寻密径全貌", 0.94)] if roi == pas.PUZZLE_BOTTOM_ROI_NORM else [],
+        ):
+            res = pas.detect_puzzle_ui(im)
+        self.assertTrue(res["found"])
+        self.assertEqual(res["label"], "janus_passage")
+
+        # Generic puzzle: top-right 规则说明 + bottom-left 重置
+        def rules_reset(_im, roi, **_kw):
+            if roi == pas.PUZZLE_RULES_ROI_NORM:
+                return [("规则说明", 0.95)]
+            if roi == pas.PUZZLE_RESET_ROI_NORM:
+                return [("重置", 0.92)]
+            return []
+
+        with mock.patch.object(pas, "_ocr_roi_items", side_effect=rules_reset):
+            res2 = pas.detect_puzzle_ui(im)
+        self.assertTrue(res2["found"])
+        self.assertEqual(res2["label"], "rules_reset_puzzle")
+
+        # Top-left Janus flavor text + bottom-left 重置 (when sweeping gold glow hides bottom pill)
+        def tl_plus_reset(_im, roi, **_kw):
+            if roi == pas.PUZZLE_TL_ROI_NORM:
+                return [("借契泰坦权能所架设的密径之门", 0.88)]
+            if roi == pas.PUZZLE_RESET_ROI_NORM:
+                return [("重置", 0.90)]
+            return []
+
+        with mock.patch.object(pas, "_ocr_roi_items", side_effect=tl_plus_reset):
+            res3 = pas.detect_puzzle_ui(im)
+        self.assertTrue(res3["found"])
+        self.assertEqual(res3["label"], "janus_passage")
+
+        # Tutorial/ordinary dialogue negatives: single 规则说明 or single 旋转视角 must NOT trigger
+        with mock.patch.object(
+            pas,
+            "_ocr_roi_items",
+            side_effect=lambda _im, roi, **_kw: [("规则说明", 0.95)] if roi == pas.PUZZLE_RULES_ROI_NORM else [],
+        ):
+            self.assertFalse(pas.detect_puzzle_ui(im)["found"])
+
+        with mock.patch.object(
+            pas,
+            "_ocr_roi_items",
+            side_effect=lambda _im, roi, **_kw: [("旋转视角", 0.95)] if roi == pas.PUZZLE_BOTTOM_ROI_NORM else [],
+        ):
+            self.assertFalse(pas.detect_puzzle_ui(im)["found"])
+
+        with mock.patch.object(
+            pas,
+            "_ocr_roi_items",
+            side_effect=lambda _im, roi, **_kw: [("我们出发吧", 0.95)] if roi == pas.PUZZLE_BOTTOM_ROI_NORM else [],
+        ):
+            self.assertFalse(pas.detect_puzzle_ui(im)["found"])
+
+        # Flat frame skipped without OCR
+        with mock.patch.object(pas, "_ocr_roi_items") as roi_mock:
+            self.assertFalse(pas.detect_puzzle_ui(Image.new("RGB", (1920, 1080), color=(0, 0, 0)))["found"])
+        roi_mock.assert_not_called()
+
+        # OCR failure never raises
+        with mock.patch.object(pas, "_ocr_roi_items", side_effect=RuntimeError("ocr down")):
+            self.assertFalse(pas.detect_puzzle_ui(im)["found"])
+
+    def test_run_loop_puzzle_ui_pauses_without_inputs_saves_snapshot_and_notifies(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        fake.capture_pil_image.return_value = self._textured_frame()
+        puzzle_state = {
+            "state": "puzzle_ui",
+            "size": [1920, 1080],
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+            "photo": {"found": False, "text": "", "score": 0.0, "click_xy": [1862, 44]},
+            "phone": {"found": False, "matched": [], "hit_count": 0, "score": 0.0},
+            "puzzle": {"found": True, "label": "janus_passage", "matched": ["找寻密径全貌"], "score": 0.95},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            notify_file = pathlib.Path(td) / "agent_notify.json"
+            args = pas.build_parser().parse_args([
+                "--max-steps", "5",
+                "--interval-s", "0",
+                "--no-focus",
+                "--stop-file", str(stop_file),
+            ])
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=puzzle_state),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(args, client=fake)
+            data = json.loads(stop_file.read_text(encoding="utf-8"))
+            notify = json.loads(notify_file.read_text(encoding="utf-8"))
+            stalls = list((pathlib.Path(td) / "stalls").glob("stall_step*_puzzle_needs_human.jpg"))
+            last_jpg = pathlib.Path(td) / "last_stop.jpg"
+            self.assertTrue(last_jpg.exists())
+            self.assertTrue(stalls)
+        self.assertEqual(rc, 0)
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["reason"], "needs-human-puzzle:janus_passage")
+        self.assertEqual(data["steps_run"], 1)
+        self.assertEqual(notify["reason"], "needs-human-puzzle:janus_passage")
+        self.assertEqual(notify["caller"], "hsr-agent/pc_auto_story")
+        self.assertEqual(notify["extra"]["event"], "needs_human_puzzle")
+        fake.key_hold.assert_not_called()
+        fake.click_at.assert_not_called()
+        fake.neutral.assert_called_once()
+        puzzle_notes = [c for c in fake.note.call_args_list if c.args and c.args[0] == "needs_human_puzzle"]
+        self.assertEqual(len(puzzle_notes), 1)
+
+
+class TestPCAutoStoryUnstuckBackoff(unittest.TestCase):
+    @staticmethod
+    def _world_info() -> dict:
+        return {
+            "state": "world",
+            "size": [1920, 1080],
+            "heading_deg": 0.0,
+            "heading_iou": 0.9,
+            "camera_deg": 0.0,
+            "camera_snr": 8.0,
+            "has_f": False,
+            "f_ratio": 0.0,
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+        }
+
+    def test_unstuck_backoff_triggers_at_stall_3_with_valid_mm_and_delta(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        frame = Image.new("RGB", (1920, 1080), color=(40, 50, 60))
+        fake.capture_pil_image.return_value = frame
+        emitted: list[dict] = []
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            args = pas.build_parser().parse_args([
+                "--max-steps", "7",
+                "--interval-s", "0",
+                "--no-focus",
+                "--no-initial-map-goto",
+                "--stop-file", str(stop_file),
+            ])
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=self._world_info()),
+                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                mock.patch.object(pas, "_minimap_motion_px", return_value=(0.0, 0.85)),
+                mock.patch.object(pas, "_frame_delta", return_value=12.0),  # real corner motion/sway
+                mock.patch.object(pas.nav_pc_bridge, "_turn_deg") as turn_mock,
+                mock.patch.object(pas.tp, "teleport_via_quest_goto", return_value={"ok": True}) as tp_mock,
+                mock.patch.object(pas, "_emit", side_effect=emitted.append),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+            ):
+                rc = pas.run_loop(args, client=fake)
+            backoff_snaps = list((pathlib.Path(td) / "stalls").glob("stall_step*_backoff_*.jpg"))
+            self.assertTrue(backoff_snaps)
+        self.assertEqual(rc, 0)
+        steps = [e for e in emitted if e.get("kind") == "step"]
+        actions = [e["action"] for e in steps]
+        self.assertIn("unstuck_peel(dir=R)", actions)
+        self.assertTrue(any(a.startswith("unstuck_backoff(dir=L,deg=120)") for a in actions), msg=actions)
+        self.assertIn("teleport_quest_goto_ok", actions)
+        tp_mock.assert_called_once()
+        # Peel called +90, backoff called -120
+        turns = [c.args[1] for c in turn_mock.call_args_list]
+        self.assertEqual(turns, [90.0, -120.0])
+        self.assertIn(mock.call("s+shift", hold_ms=pas.UNSTUCK_BACKOFF_HOLD_MS, post_ms=150), fake.key_hold.call_args_list)
+
+    def test_unstuck_backoff_skipped_when_mm_none_or_frozen_delta(self):
+        for mm_val in (None, (0.0, 0.9)):
+            with self.subTest(mm_val=mm_val):
+                fake = mock.MagicMock()
+                fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+                fake.capture_pil_image.return_value = Image.new("RGB", (1920, 1080), color=(40, 40, 50))
+                with tempfile.TemporaryDirectory() as td:
+                    stop_file = pathlib.Path(td) / "last_stop.json"
+                    args = pas.build_parser().parse_args([
+                        "--max-steps", "12",
+                        "--interval-s", "0",
+                        "--no-focus",
+                        "--no-initial-map-goto",
+                        "--stop-file", str(stop_file),
+                    ])
+                    with (
+                        mock.patch.object(pas, "classify_pc_state", return_value=self._world_info()),
+                        mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                        mock.patch.object(pas, "_minimap_motion_px", return_value=mm_val),
+                        mock.patch.object(pas.tp, "teleport_via_quest_goto", return_value={"ok": False, "reason": "MAP_FAIL"}),
+                        mock.patch.object(pas.time, "sleep"),
+                        mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                        mock.patch("sys.stdout"),
+                    ):
+                        rc = pas.run_loop(args, client=fake)
+                    data = json.loads(stop_file.read_text(encoding="utf-8"))
+                self.assertEqual(rc, 0)
+                self.assertEqual(data["reason"], "capture-frozen")
+                s_shift_calls = [c for c in fake.key_hold.call_args_list if c.args and c.args[0] == "s+shift"]
+                self.assertEqual(s_shift_calls, [])
 
 
 if __name__ == "__main__":

@@ -59,6 +59,26 @@ DEFAULT_NOTIFY_FILE = ROOT_DIR / "cache" / "pc_bridge" / "agent_notify.json"
 DEFAULT_STOP_FILE = ROOT_DIR / "cache" / "pc_bridge" / "last_stop.json"
 
 
+_FOREGROUND_STOP_MARKERS = (
+    "not foreground",
+    "refused explicit target focus",
+    "foreground-timeout",
+)
+_HUMAN_NEEDED_STOP_PREFIXES = ("needs-human-puzzle",)
+
+
+def is_foreground_stop_reason(reason: str | None) -> bool:
+    """Return True when the stop was caused by window focus loss (not a stall/crash)."""
+    low = (reason or "").lower()
+    return any(marker in low for marker in _FOREGROUND_STOP_MARKERS)
+
+
+def is_human_needed_stop_reason(reason: str | None) -> bool:
+    """Return True when pc_auto_story paused intentionally for human intervention."""
+    low = (reason or "").strip().lower()
+    return any(low.startswith(prefix) for prefix in _HUMAN_NEEDED_STOP_PREFIXES)
+
+
 def decide_watchdog_action(
     *,
     running: bool,
@@ -138,6 +158,7 @@ def run_watchdog(
     window_s = max(60.0, float(args.window_min)) * 60.0
     interval_s = max(1.0, float(args.interval_s))
     max_resumes = max(1, int(args.max_resumes))
+    fg_retry_interval_s = max(interval_s, float(getattr(args, "foreground_retry_s", 30.0)))
 
     pid_meta = {
         "ok": True,
@@ -156,6 +177,8 @@ def run_watchdog(
     cli = client if client is not None else pcb.PCBridgeClient(caller=CALLER)
     resume_times: list[float] = []
     handled_episode: str | None = None
+    fg_notified_episode: str | None = None
+    last_fg_resume_at = -1e9
 
     try:
         while True:
@@ -196,73 +219,165 @@ def run_watchdog(
                 else:
                     key = episode_key(stop_payload)
                     if key != handled_episode:
-                        handled_episode = key
                         reason = str((stop_payload or {}).get("reason") or "process not running")
                         steps_run = (stop_payload or {}).get("steps_run")
-                        ctl.append_watchdog_log(
-                            log_file,
-                            {
-                                "kind": "watchdog",
-                                "event": "auto_stop_detected",
-                                "reason": reason,
-                                "steps_run": steps_run,
-                                "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
-                            },
-                        )
-                        send_agent_note(
-                            cli,
-                            decision="auto_story stopped",
-                            reason=reason,
-                            extra={"event": "auto_stop_detected", "steps_run": steps_run},
-                            notify_file=notify_file,
-                        )
-                        if action == "resume":
-                            resume_times.append(now)
-                            res = ctl.start_auto_story(
-                                max_steps=int(args.resume_max_steps),
-                                max_minutes=float(args.resume_max_minutes),
-                                start_hud=False,
-                                start_watchdog=False,
-                            )
-                            # The watchdog itself usually sits in a non-interactive
-                            # session: re-ensure the HUD via the session-aware spawn
-                            # channel, but only when no HUD process is alive.
-                            hud_res: dict[str, Any] | None = None
-                            try:
-                                hud_res = ensure_hud_fn() if ensure_hud_fn is not None else ctl.ensure_hud_running()
-                            except Exception as exc:
-                                hud_res = {"ok": False, "error": str(exc)[:200]}
+                        if is_human_needed_stop_reason(reason):
+                            handled_episode = key
                             ctl.append_watchdog_log(
                                 log_file,
                                 {
                                     "kind": "watchdog",
-                                    "event": "auto_resume",
-                                    "resume_count": len(resume_times),
-                                    "ok": bool(res.get("ok")),
-                                    "error": None if res.get("ok") else str(res.get("error"))[:200],
-                                    "hud": hud_res,
-                                    "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
-                                },
-                            )
-                        else:
-                            ctl.append_watchdog_log(
-                                log_file,
-                                {
-                                    "kind": "watchdog",
-                                    "event": "resume_limit_reached",
-                                    "max_resumes": max_resumes,
-                                    "window_min": float(args.window_min),
-                                    "reason": "resume limit reached, needs human",
+                                    "event": "auto_stop_detected",
+                                    "reason": reason,
+                                    "steps_run": steps_run,
                                     "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
                                 },
                             )
                             send_agent_note(
                                 cli,
-                                decision="auto_story resume limit reached",
-                                reason="resume limit reached, needs human",
-                                extra={"event": "resume_limit_reached", "max_resumes": max_resumes, "window_min": float(args.window_min)},
+                                decision="auto_story paused: needs human",
+                                reason=reason,
+                                extra={"event": "needs_human_stop", "steps_run": steps_run},
                                 notify_file=notify_file,
                             )
+                            ctl.append_watchdog_log(
+                                log_file,
+                                {
+                                    "kind": "watchdog",
+                                    "event": "needs_human_skip_resume",
+                                    "reason": reason,
+                                    "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+                                },
+                            )
+                        elif is_foreground_stop_reason(reason):
+                            # Focus loss must NOT consume the max_resumes fuse quota.
+                            # Use an independent backoff interval before retrying.
+                            if key != fg_notified_episode:
+                                fg_notified_episode = key
+                                ctl.append_watchdog_log(
+                                    log_file,
+                                    {
+                                        "kind": "watchdog",
+                                        "event": "auto_stop_detected",
+                                        "reason": reason,
+                                        "steps_run": steps_run,
+                                        "counts_toward_fuse": False,
+                                        "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+                                    },
+                                )
+                                send_agent_note(
+                                    cli,
+                                    decision="auto_story stopped (foreground lost)",
+                                    reason=reason,
+                                    extra={"event": "foreground_stop_detected", "steps_run": steps_run},
+                                    notify_file=notify_file,
+                                )
+                            if action == "limit_reached":
+                                handled_episode = key
+                            elif (now - last_fg_resume_at) >= fg_retry_interval_s:
+                                handled_episode = key
+                                last_fg_resume_at = now
+                                res = ctl.start_auto_story(
+                                    max_steps=int(args.resume_max_steps),
+                                    max_minutes=float(args.resume_max_minutes),
+                                    start_hud=False,
+                                    start_watchdog=False,
+                                )
+                                hud_res: dict[str, Any] | None = None
+                                try:
+                                    hud_res = ensure_hud_fn() if ensure_hud_fn is not None else ctl.ensure_hud_running()
+                                except Exception as exc:
+                                    hud_res = {"ok": False, "error": str(exc)[:200]}
+                                ctl.append_watchdog_log(
+                                    log_file,
+                                    {
+                                        "kind": "watchdog",
+                                        "event": "auto_resume",
+                                        "resume_count": len(resume_times),
+                                        "counts_toward_fuse": False,
+                                        "ok": bool(res.get("ok")),
+                                        "error": None if res.get("ok") else str(res.get("error"))[:200],
+                                        "hud": hud_res,
+                                        "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+                                    },
+                                )
+                            else:
+                                ctl.append_watchdog_log(
+                                    log_file,
+                                    {
+                                        "kind": "watchdog",
+                                        "event": "foreground_backoff_skip",
+                                        "reason": reason,
+                                        "retry_after_s": round(max(0.0, fg_retry_interval_s - (now - last_fg_resume_at)), 1),
+                                        "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+                                    },
+                                )
+                        else:
+                            handled_episode = key
+                            ctl.append_watchdog_log(
+                                log_file,
+                                {
+                                    "kind": "watchdog",
+                                    "event": "auto_stop_detected",
+                                    "reason": reason,
+                                    "steps_run": steps_run,
+                                    "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+                                },
+                            )
+                            send_agent_note(
+                                cli,
+                                decision="auto_story stopped",
+                                reason=reason,
+                                extra={"event": "auto_stop_detected", "steps_run": steps_run},
+                                notify_file=notify_file,
+                            )
+                            if action == "resume":
+                                resume_times.append(now)
+                                res = ctl.start_auto_story(
+                                    max_steps=int(args.resume_max_steps),
+                                    max_minutes=float(args.resume_max_minutes),
+                                    start_hud=False,
+                                    start_watchdog=False,
+                                )
+                                # The watchdog itself usually sits in a non-interactive
+                                # session: re-ensure the HUD via the session-aware spawn
+                                # channel, but only when no HUD process is alive.
+                                hud_res = None
+                                try:
+                                    hud_res = ensure_hud_fn() if ensure_hud_fn is not None else ctl.ensure_hud_running()
+                                except Exception as exc:
+                                    hud_res = {"ok": False, "error": str(exc)[:200]}
+                                ctl.append_watchdog_log(
+                                    log_file,
+                                    {
+                                        "kind": "watchdog",
+                                        "event": "auto_resume",
+                                        "resume_count": len(resume_times),
+                                        "ok": bool(res.get("ok")),
+                                        "error": None if res.get("ok") else str(res.get("error"))[:200],
+                                        "hud": hud_res,
+                                        "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+                                    },
+                                )
+                            else:
+                                ctl.append_watchdog_log(
+                                    log_file,
+                                    {
+                                        "kind": "watchdog",
+                                        "event": "resume_limit_reached",
+                                        "max_resumes": max_resumes,
+                                        "window_min": float(args.window_min),
+                                        "reason": "resume limit reached, needs human",
+                                        "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+                                    },
+                                )
+                                send_agent_note(
+                                    cli,
+                                    decision="auto_story resume limit reached",
+                                    reason="resume limit reached, needs human",
+                                    extra={"event": "resume_limit_reached", "max_resumes": max_resumes, "window_min": float(args.window_min)},
+                                    notify_file=notify_file,
+                                )
             elif action == "running":
                 handled_episode = None
 
@@ -278,6 +393,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--window-min", type=float, default=30.0, help="Sliding fuse window minutes (default 30)")
     ap.add_argument("--resume-max-steps", type=int, default=400, help="--max-steps used for auto-resume (default 400)")
     ap.add_argument("--resume-max-minutes", type=float, default=40.0, help="--max-minutes used for auto-resume (default 40)")
+    ap.add_argument("--foreground-retry-s", type=float, default=30.0, help="Min backoff seconds between foreground-loss auto-resumes (default 30)")
     ap.add_argument("--pid-file", default=str(DEFAULT_PID_FILE))
     return ap
 

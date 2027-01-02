@@ -42,6 +42,7 @@ SCRIPTS_DIR = TOOLS_DIR.parent
 ROOT_DIR = SCRIPTS_DIR.parent
 DEFAULT_STOP_FILE = ROOT_DIR / "cache" / "pc_bridge" / "last_stop.json"
 DEFAULT_STATE_FILE = ROOT_DIR / "cache" / "pc_bridge" / "story_state.json"
+DEFAULT_NOTIFY_FILE = ROOT_DIR / "cache" / "pc_bridge" / "agent_notify.json"
 STALL_DIR = ROOT_DIR / "cache" / "pc_bridge" / "stalls"
 STALL_SNAPSHOT_KEEP = 100
 AUDIT_LOG_HINT = (
@@ -72,6 +73,32 @@ CONFIRM_BTN_REF = (1549, 1013)     # 1920x1080 -> (1162, 760)
 PHOTO_CLOSE_BTN_REF = (2482, 59)   # 1920x1080 -> (1862, 44)
 PHOTO_TITLE_ROI_NORM = (0.35, 0.035, 0.65, 0.12)
 PHOTO_SUCCESS_KEYWORDS = ("拍摄成功",)
+# Right-side Esc Phone Menu panel (calibrated from 2027-01-02 21:31 incident).
+PHONE_MENU_ROI_NORM = (0.65, 0.19, 0.95, 0.90)
+PHONE_MENU_KEYWORDS = (
+    "开拓等级",
+    "均衡等级",
+    "里程",
+    "无名勋礼",
+    "游戏工具",
+    "联机玩法",
+    "教学目录",
+    "旅情事记",
+    "委托",
+    "跃迁",
+    "合成",
+    "成就",
+    "编队",
+    "背包",
+)
+PHONE_MENU_MIN_HITS = 2
+PHONE_CLOSE_MAX_ATTEMPTS = 1
+PHONE_CLOSE_COOLDOWN_S = 10.0
+# Puzzle mini-game UI ROIs (calibrated from 2027-01-02 21:08 Janus Passage incident).
+PUZZLE_BOTTOM_ROI_NORM = (0.30, 0.78, 0.70, 0.91)
+PUZZLE_RULES_ROI_NORM = (0.78, 0.01, 0.96, 0.10)
+PUZZLE_RESET_ROI_NORM = (0.01, 0.79, 0.13, 0.94)
+PUZZLE_TL_ROI_NORM = (0.015, 0.07, 0.28, 0.25)
 SKIP_SCORE_MIN = 0.55
 CONFIRM_STRIP_MIN = 195.0
 CONFIRM_TOP_MIN = 195.0
@@ -79,10 +106,14 @@ CONFIRM_TOP_STD_MAX = 25.0
 WORLD_IOU_MIN = 0.35
 PLAN_SNAP_RADIUS = 24
 STALL_DELTA_MIN = 2.0
+UI_STUCK_DELTA_MIN = 1.2
 MINIMAP_CORR_MIN = 0.20
 MINIMAP_MOVE_RESET_PX = 3.0
 MINIMAP_BLIND_LIMIT = 6
 PEEL_STALL_STREAK = 2
+UNSTUCK_BACKOFF_STALL_STREAK = 3
+UNSTUCK_BACKOFF_HOLD_MS = 1050
+UNSTUCK_BACKOFF_TURN_DEG = 120.0
 MAX_STALL_STREAK = 4
 MAX_RECOVERIES = 3
 MAX_UI_STUCK = 8
@@ -151,6 +182,12 @@ F_LOOP_COOLDOWN_STEPS = 6
 TRANSIENT_CAPTURE_RETRIES = 3
 TRANSIENT_CAPTURE_RETRY_SLEEP_S = 1.2
 _TRANSIENT_CAPTURE_MARKERS = ("empty/black/flat",)
+# Foreground-loss wait (2027-01-02 alt-tab incident): pause cleanly and poll
+# for game focus without sending inputs or advancing stall/ui_stuck counters.
+FOREGROUND_WAIT_MAX_S = 180.0
+FOREGROUND_WAIT_POLL_S = 2.5
+FOREGROUND_WAIT_NOTE_INTERVAL_S = 15.0
+_FOREGROUND_ERROR_MARKERS = ("not foreground", "refused explicit target focus")
 
 # Pure-geometric 34x26 Sobel template for HSR dialogue hollow `▷|` icon (1080p space).
 _SKIP_TEMPLATE_CACHE: np.ndarray | None = None
@@ -503,6 +540,134 @@ def detect_photo_success_popup(im: Image.Image) -> dict[str, Any]:
     return result
 
 
+def _ocr_roi_items(
+    im: Image.Image,
+    roi_norm: tuple[float, float, float, float],
+    *,
+    min_std: float = 8.0,
+    min_score: float = 0.45,
+) -> list[tuple[str, float]]:
+    """Run OCR on a normalized ROI, returning `(normalized_no_space_text, score)` pairs."""
+    w, h = im.size
+    x1 = max(0, int(round(w * roi_norm[0])))
+    y1 = max(0, int(round(h * roi_norm[1])))
+    x2 = min(w, int(round(w * roi_norm[2])))
+    y2 = min(h, int(round(h * roi_norm[3])))
+    if x2 <= x1 or y2 <= y1:
+        return []
+    crop = im.crop((x1, y1, x2, y2))
+    crop_gray = np.array(crop.convert("L"), dtype=np.float32)
+    if float(np.std(crop_gray)) < min_std:
+        return []
+    ocr = obs_mod._get_ocr()
+    res, _ = ocr(np.array(crop))
+    items: list[tuple[str, float]] = []
+    for item in (res or []):
+        if not item or len(item) < 3:
+            continue
+        raw_txt, score = str(item[1]).strip(), float(item[2])
+        if score < min_score:
+            continue
+        norm_txt = "".join(raw_txt.split())
+        if norm_txt:
+            items.append((norm_txt, score))
+    return items
+
+
+def detect_phone_menu(im: Image.Image) -> dict[str, Any]:
+    """Detect the right-side Esc Phone Menu panel via keyword-combination OCR."""
+    result: dict[str, Any] = {"found": False, "matched": [], "hit_count": 0, "score": 0.0}
+    try:
+        frame_gray = np.array(im.resize((320, 180), Image.BILINEAR).convert("L"), dtype=np.float32)
+        if float(np.std(frame_gray)) < 9.0:
+            return result
+        items = _ocr_roi_items(im, PHONE_MENU_ROI_NORM, min_std=10.0, min_score=0.55)
+        if not items:
+            return result
+        matched: list[str] = []
+        max_score = 0.0
+        for kw in PHONE_MENU_KEYWORDS:
+            for txt, sc in items:
+                if kw in txt:
+                    matched.append(kw)
+                    if sc > max_score:
+                        max_score = sc
+                    break
+        result["matched"] = matched
+        result["hit_count"] = len(matched)
+        result["score"] = round(max_score, 4)
+        result["found"] = len(matched) >= PHONE_MENU_MIN_HITS
+    except Exception:
+        return result
+    return result
+
+
+def detect_puzzle_ui(im: Image.Image) -> dict[str, Any]:
+    """Detect puzzle mini-game screens (e.g. Janus Passage) that require human play."""
+    result: dict[str, Any] = {"found": False, "label": "", "matched": [], "score": 0.0}
+    try:
+        frame_gray = np.array(im.resize((320, 180), Image.BILINEAR).convert("L"), dtype=np.float32)
+        if float(np.std(frame_gray)) < 9.0:
+            return result
+
+        bottom_items = _ocr_roi_items(im, PUZZLE_BOTTOM_ROI_NORM, min_std=8.0, min_score=0.45)
+        bottom_txt = "|".join(t for t, _ in bottom_items)
+        bottom_score = max((s for _, s in bottom_items), default=0.0)
+        if "找寻密径全貌" in bottom_txt or "密径全貌" in bottom_txt:
+            kw = "找寻密径全貌" if "找寻密径全貌" in bottom_txt else "密径全貌"
+            return {"found": True, "label": "janus_passage", "matched": [kw], "score": round(bottom_score, 4)}
+
+        rules_items = _ocr_roi_items(im, PUZZLE_RULES_ROI_NORM, min_std=8.0, min_score=0.50)
+        reset_items = _ocr_roi_items(im, PUZZLE_RESET_ROI_NORM, min_std=8.0, min_score=0.50)
+        rules_txt = "|".join(t for t, _ in rules_items)
+        reset_txt = "|".join(t for t, _ in reset_items)
+        has_rules = "规则说明" in rules_txt
+        has_reset = "重置" in reset_txt
+        has_rotate = "旋转视角" in bottom_txt
+        max_sc = max(
+            bottom_score,
+            max((s for _, s in rules_items), default=0.0),
+            max((s for _, s in reset_items), default=0.0),
+        )
+
+        if has_rules and has_reset:
+            matched = ["规则说明", "重置"]
+            if has_rotate:
+                matched.append("旋转视角")
+            label = "janus_passage" if ("密径" in bottom_txt or "全貌" in bottom_txt) else "rules_reset_puzzle"
+            return {"found": True, "label": label, "matched": matched, "score": round(max_sc, 4)}
+
+        if has_rotate and (has_rules or has_reset or "密径" in bottom_txt or "全貌" in bottom_txt):
+            matched = ["旋转视角"]
+            if has_rules:
+                matched.append("规则说明")
+            if has_reset:
+                matched.append("重置")
+            if "密径" in bottom_txt:
+                matched.append("密径")
+            if "全貌" in bottom_txt:
+                matched.append("全貌")
+            label = "janus_passage" if ("密径" in bottom_txt or "全貌" in bottom_txt) else "rotate_view_puzzle"
+            return {"found": True, "label": label, "matched": matched, "score": round(max_sc, 4)}
+
+        tl_items = _ocr_roi_items(im, PUZZLE_TL_ROI_NORM, min_std=8.0, min_score=0.45)
+        tl_txt = "|".join(t for t, _ in tl_items)
+        tl_score = max((s for _, s in tl_items), default=0.0)
+        has_janus_tl = "密径之门" in tl_txt or ("密径" in tl_txt and "泰坦" in tl_txt)
+        if has_janus_tl and (has_rules or has_reset or "全貌" in bottom_txt or "找寻" in bottom_txt or "密径" in bottom_txt):
+            matched = ["密径之门" if "密径之门" in tl_txt else "密径+泰坦"]
+            if has_rules:
+                matched.append("规则说明")
+            if has_reset:
+                matched.append("重置")
+            if "全貌" in bottom_txt or "找寻" in bottom_txt or "密径" in bottom_txt:
+                matched.append("bottom_hint")
+            return {"found": True, "label": "janus_passage", "matched": matched, "score": round(max(max_sc, tl_score), 4)}
+    except Exception:
+        return result
+    return result
+
+
 def classify_pc_state(im: Image.Image) -> dict[str, Any]:
     hdg, iou = obs_mod.detect_minimap_heading(im)
     cam, snr = obs_mod.detect_minimap_camera(im) if iou >= WORLD_IOU_MIN else (-1.0, 0.0)
@@ -513,6 +678,8 @@ def classify_pc_state(im: Image.Image) -> dict[str, Any]:
     w, h = im.size
     px, py = ui_coords.ref_to_client(PHOTO_CLOSE_BTN_REF[0], PHOTO_CLOSE_BTN_REF[1], w, h)
     photo: dict[str, Any] = {"found": False, "text": "", "score": 0.0, "click_xy": [px, py]}
+    phone: dict[str, Any] = {"found": False, "matched": [], "hit_count": 0, "score": 0.0}
+    puzzle: dict[str, Any] = {"found": False, "label": "", "matched": [], "score": 0.0}
 
     if confirm["found"]:
         state = "dialogue_confirm"
@@ -524,7 +691,15 @@ def classify_pc_state(im: Image.Image) -> dict[str, Any]:
         state = "dialogue_skip"
     else:
         photo = detect_photo_success_popup(im)
-        state = "photo_success" if photo["found"] else "ui_or_dialogue"
+        if photo["found"]:
+            state = "photo_success"
+        else:
+            phone = detect_phone_menu(im)
+            if phone["found"]:
+                state = "phone_menu"
+            else:
+                puzzle = detect_puzzle_ui(im)
+                state = "puzzle_ui" if puzzle["found"] else "ui_or_dialogue"
 
     return {
         "state": state,
@@ -539,6 +714,8 @@ def classify_pc_state(im: Image.Image) -> dict[str, Any]:
         "skip": skip,
         "confirm": confirm,
         "photo": photo,
+        "phone": phone,
+        "puzzle": puzzle,
     }
 
 
@@ -654,6 +831,84 @@ def _is_transient_capture_error(exc: BaseException) -> bool:
         return False
     msg = str(exc).lower()
     return any(marker in msg for marker in _TRANSIENT_CAPTURE_MARKERS)
+
+
+def _is_foreground_error(exc: BaseException) -> bool:
+    if not isinstance(exc, pcb.PCBridgeError):
+        return False
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _FOREGROUND_ERROR_MARKERS)
+
+
+def _wait_for_foreground(
+    cli: Any,
+    *,
+    max_wait_s: float,
+    poll_s: float,
+    deadline: float,
+    state_file: pathlib.Path | None,
+    step: int,
+    game_pid: int,
+    allow_focus: bool,
+    initial_error: str,
+) -> tuple[bool, float]:
+    """Wait without sending inputs until the game returns to foreground.
+
+    Returns ``(recovered, waited_seconds)``. Respects both ``max_wait_s`` and the
+    overall loop ``deadline``. Writes ``waiting_foreground`` to ``story_state.json``
+    and emits throttled ``cli.note`` entries.
+    """
+    start = time.monotonic()
+    fg_deadline = min(deadline, start + max(0.0, float(max_wait_s)))
+    poll_interval = max(0.1, float(poll_s))
+    last_note_at = -1e9
+    write_story_state(state_file, state="waiting_foreground", step=step, action="waiting_foreground", pid=game_pid)
+    try:
+        cli.note(
+            "waiting_foreground",
+            state="waiting_foreground",
+            reason=f"paused max={max_wait_s:.0f}s err={initial_error[:120]}",
+        )
+        last_note_at = start
+    except Exception:
+        pass
+
+    while True:
+        now = time.monotonic()
+        remaining = fg_deadline - now
+        if remaining <= 0.0:
+            return False, max(0.0, now - start)
+        time.sleep(min(poll_interval, remaining))
+        now = time.monotonic()
+        if allow_focus:
+            try:
+                res = cli.focus()
+                if not (isinstance(res, dict) and res.get("ok") is False):
+                    return True, max(0.0, now - start)
+            except pcb.PCBridgeError as exc:
+                err_txt = str(exc)
+            except Exception as exc:
+                err_txt = str(exc)
+        else:
+            try:
+                cli.capture_pil_image()
+                return True, max(0.0, now - start)
+            except pcb.PCBridgeError as exc:
+                if not _is_foreground_error(exc):
+                    raise
+                err_txt = str(exc)
+        if now - last_note_at >= FOREGROUND_WAIT_NOTE_INTERVAL_S:
+            last_note_at = now
+            waited = now - start
+            write_story_state(state_file, state="waiting_foreground", step=step, action=f"waiting_foreground({waited:.0f}s)", pid=game_pid)
+            try:
+                cli.note(
+                    "waiting_foreground",
+                    state="waiting_foreground",
+                    reason=f"waited={waited:.0f}s/{max_wait_s:.0f}s err={err_txt[:100]}",
+                )
+            except Exception:
+                pass
 
 
 def _capture_with_transient_retry(
@@ -899,6 +1154,31 @@ def write_story_state(
         pass
 
 
+def write_agent_notify(
+    notify_file: pathlib.Path | None,
+    *,
+    decision: str,
+    reason: str,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    """Best-effort atomic write of `agent_notify.json` following watchdog schema."""
+    if notify_file is None:
+        return
+    try:
+        payload: dict[str, Any] = {
+            "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "caller": "hsr-agent/pc_auto_story",
+            "decision": decision,
+            "reason": reason,
+        }
+        if isinstance(extra, dict) and extra:
+            payload["extra"] = extra
+        raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        _atomic_write_bytes(pathlib.Path(notify_file), raw)
+    except Exception:
+        pass
+
+
 def write_stop_handoff(
     stop_file: pathlib.Path,
     *,
@@ -957,7 +1237,9 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
     stop_file = _resolve_stop_file(args)
     state_file = _resolve_state_file(args)
     stall_dir = _resolve_stall_dir(args)
+    notify_file = stop_file.parent / "agent_notify.json" if stop_file is not None else None
     stall_keep = max(1, int(getattr(args, "stall_keep", STALL_SNAPSHOT_KEEP)))
+    foreground_wait_s = max(0.0, float(getattr(args, "foreground_wait_s", FOREGROUND_WAIT_MAX_S)))
     game_pid = os.getpid()
 
     def _snap(event: str) -> None:
@@ -970,6 +1252,7 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
     freeze_streak = 0
     freeze_turn_seen = False
     peel_attempted_for_anchor = False
+    backoff_attempted_for_anchor = False
     peel_dir = 1.0
     turn_scale = 1.0
     prev_turn_err: float | None = None
@@ -993,6 +1276,8 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
     f_anchor_im: Image.Image | None = None
     f_cooldown_steps = 0
     photo_close_attempts = 0
+    phone_close_attempts = 0
+    last_phone_close_at = -1e9
     stop_reason = "max-steps"
     started = False
 
@@ -1043,513 +1328,618 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                 stop_reason = "max-minutes"
                 break
 
-            im, cap_retries = _capture_with_transient_retry(cli)
-            if cap_retries > 0:
-                try:
-                    cli.note(
-                        "capture_transient_retry_ok",
-                        reason=f"recovered after {cap_retries} empty/black/flat retry(s)",
-                    )
-                except Exception:
-                    pass
-            steps_run += 1
-            info = classify_pc_state(im)
-            delta = _frame_delta(prev_im, im)
-            prev_im = im
-            state = info["state"]
-            last_state = state
-            action_taken = "noop"
-
-            if args.dry_run:
-                last_action = "dry-run"
-                _emit({"kind": "step", "step": step, "state": state, "delta": round(delta, 2), "action": "dry-run", "info": info})
-                continue
-
-            if state != "combat":
-                auto_off_streak = 0
-                speed_off_streak = 0
-                auto_click_attempts = 0
-                speed_click_attempts = 0
-            if state != "photo_success":
-                photo_close_attempts = 0
-            if state != "world":
-                stall_anchor_im = None
-                unmoved_blind_streak = 0
-                peel_attempted_for_anchor = False
-                freeze_streak = 0
-                freeze_turn_seen = False
-                prev_turn_err = None
-                prev_desired_hdg = None
-                f_press_streak = 0
-                f_anchor_im = None
-                f_cooldown_steps = 0
-
-            if state == "dialogue_confirm":
-                if skip_clicks >= MAX_SKIP_CLICKS:
-                    stop_reason = "max-skip-clicks"
-                    break
-                cx, cy = info["confirm"]["click_xy"]
-                cli.click_at(cx, cy, post_ms=1200)
-                skip_clicks += 1
-                ui_stuck = 0
-                stall_streak = 0
-                action_taken = f"click_confirm({cx},{cy})"
-                last_action = action_taken
-                cli.note(action_taken, state=state, reason="dialogue skip confirm popup")
-
-            elif state == "dialogue_skip" and not args.no_skip:
-                if skip_clicks >= MAX_SKIP_CLICKS:
-                    stop_reason = "max-skip-clicks"
-                    break
-                cx, cy = info["skip"]["click_xy"]
-                cfx, cfy = ui_coords.ref_to_client(*CONFIRM_BTN_REF, im.size[0], im.size[1])
-                cli.click_at(cx, cy, post_ms=900)
-                cli.click_at(cfx, cfy, post_ms=1200)
-                skip_clicks += 1
-                ui_stuck = 0
-                stall_streak = 0
-                action_taken = f"click_skip_and_confirm({cx},{cy}->{cfx},{cfy})"
-                last_action = action_taken
-                _snap("skip_click")
-                cli.note(action_taken, state=state, reason=f"score={info['skip']['score']}")
-
-            elif state == "combat":
-                ui_stuck = 0
-                stall_streak = 0
-                cw, ch = im.size
-                comb = info["combat"]
-                now_mono = time.monotonic()
-                auto_flag = comb.get("auto_battle")
-                speed_flag = comb.get("speed_2x")
-                auto_off_streak = auto_off_streak + 1 if auto_flag is False else 0
-                speed_off_streak = speed_off_streak + 1 if speed_flag is False else 0
-                auto_cd_rem = max(0.0, COMBAT_TOGGLE_COOLDOWN_S - (now_mono - last_auto_click_at))
-                speed_cd_rem = max(0.0, COMBAT_TOGGLE_COOLDOWN_S - (now_mono - last_speed_click_at))
-                # Each toggle may be clicked at most MAX_COMBAT_TOGGLE_ATTEMPTS per
-                # combat encounter: click -> confirm via screenshots (the per-frame
-                # `auto_battle`/`speed_2x` flags) -> at most one retry if still off.
-                # Once the attempt budget is exhausted, never click again (clicking an
-                # already-on toggle would turn it OFF).
-                auto_clickable = (
-                    auto_flag is False
-                    and auto_click_attempts < MAX_COMBAT_TOGGLE_ATTEMPTS
-                    and auto_off_streak >= COMBAT_TOGGLE_CONFIRM_FRAMES
-                )
-                speed_clickable = (
-                    speed_flag is False
-                    and speed_click_attempts < MAX_COMBAT_TOGGLE_ATTEMPTS
-                    and speed_off_streak >= COMBAT_TOGGLE_CONFIRM_FRAMES
-                )
-                note_reason: str | None = None
-                if auto_clickable and auto_cd_rem <= 0.0:
-                    ax, ay = ui_coords.ref_to_client(*ui_coords.get_ui_point("combat_auto_battle", (2305, 70)), cw, ch)
-                    cli.click_at(ax, ay, post_ms=300)
-                    last_auto_click_at = now_mono
-                    auto_click_attempts += 1
-                    action_taken = (
-                        f"enable_auto_battle({ax},{ay},attempt={auto_click_attempts}/{MAX_COMBAT_TOGGLE_ATTEMPTS})"
-                    )
-                elif speed_clickable and speed_cd_rem <= 0.0:
-                    sx, sy = ui_coords.ref_to_client(*ui_coords.get_ui_point("combat_speed_2x", (2180, 70)), cw, ch)
-                    cli.click_at(sx, sy, post_ms=300)
-                    last_speed_click_at = now_mono
-                    speed_click_attempts += 1
-                    action_taken = (
-                        f"enable_speed_2x({sx},{sy},attempt={speed_click_attempts}/{MAX_COMBAT_TOGGLE_ATTEMPTS})"
-                    )
-                else:
-                    time.sleep(2.0)
-                    action_taken = "wait_combat"
-                    if auto_flag is False:
-                        if auto_off_streak < COMBAT_TOGGLE_CONFIRM_FRAMES:
-                            note_reason = f"confirm_auto:{auto_off_streak}/{COMBAT_TOGGLE_CONFIRM_FRAMES}"
-                        elif auto_click_attempts >= MAX_COMBAT_TOGGLE_ATTEMPTS:
-                            note_reason = (
-                                f"exhausted_auto:{auto_click_attempts}/{MAX_COMBAT_TOGGLE_ATTEMPTS}"
-                                "(toggle stays off; needs human)"
-                            )
-                        else:
-                            note_reason = f"cooldown_auto:{auto_cd_rem:.1f}s"
-                    elif speed_flag is False:
-                        if speed_off_streak < COMBAT_TOGGLE_CONFIRM_FRAMES:
-                            note_reason = f"confirm_speed:{speed_off_streak}/{COMBAT_TOGGLE_CONFIRM_FRAMES}"
-                        elif speed_click_attempts >= MAX_COMBAT_TOGGLE_ATTEMPTS:
-                            note_reason = (
-                                f"exhausted_speed:{speed_click_attempts}/{MAX_COMBAT_TOGGLE_ATTEMPTS}"
-                                "(toggle stays off; needs human)"
-                            )
-                        else:
-                            note_reason = f"cooldown_speed:{speed_cd_rem:.1f}s"
-                last_action = action_taken
-                cli.note(action_taken, state=state, **({"reason": note_reason} if note_reason else {}))
-
-            elif state == "world":
-                ui_stuck = 0
-                last_auto_click_at = -1e9
-                last_speed_click_at = -1e9
-                if info["has_f"]:
-                    f_txt = obs_mod.ocr_f_prompt_text(im) or ""
-                    blocked, kw = ui_coords.is_blocked_text(f_txt)
-                    if blocked:
-                        stop_reason = f"blocked-f-prompt:{kw}"
-                        cli.note("safety_stop", state=state, reason=stop_reason)
-                        break
-                    # Real minimap displacement means we left the previous prompt
-                    # (possibly entering a new one); clear the loop guard.
-                    if f_anchor_im is not None:
-                        f_mm = _minimap_motion_px(f_anchor_im, im)
-                        if f_mm is not None and f_mm[0] >= MINIMAP_MOVE_RESET_PX:
-                            f_press_streak = 0
-                            f_anchor_im = None
-                            f_cooldown_steps = 0
-                    ignore_f = False
-                    if f_cooldown_steps > 0:
-                        f_cooldown_steps -= 1
-                        ignore_f = True
+            try:
+                im, cap_retries = _capture_with_transient_retry(cli)
+                if cap_retries > 0:
+                    try:
                         cli.note(
-                            "f_loop_cooldown",
-                            state=state,
-                            reason=f"skip_f remaining={f_cooldown_steps}/{F_LOOP_COOLDOWN_STEPS} txt={f_txt[:20]}",
+                            "capture_transient_retry_ok",
+                            reason=f"recovered after {cap_retries} empty/black/flat retry(s)",
                         )
-                    elif f_press_streak >= F_LOOP_MAX_PRESSES:
-                        prev_streak = f_press_streak
-                        f_press_streak = 0
-                        f_cooldown_steps = max(0, F_LOOP_COOLDOWN_STEPS - 1)
-                        ignore_f = True
-                        cli.note(
-                            "f_loop_cooldown",
-                            state=state,
-                            reason=(
-                                f"triggered after {prev_streak} presses; "
-                                f"skip_f remaining={f_cooldown_steps}/{F_LOOP_COOLDOWN_STEPS} txt={f_txt[:20]}"
-                            ),
-                        )
-                else:
-                    ignore_f = True
+                    except Exception:
+                        pass
+                steps_run += 1
+                info = classify_pc_state(im)
+                delta = _frame_delta(prev_im, im)
+                prev_im = im
+                state = info["state"]
+                last_state = state
+                action_taken = "noop"
+
+                if args.dry_run:
+                    last_action = "dry-run"
+                    _emit({"kind": "step", "step": step, "state": state, "delta": round(delta, 2), "action": "dry-run", "info": info})
+                    continue
+
+                if state != "combat":
+                    auto_off_streak = 0
+                    speed_off_streak = 0
+                    auto_click_attempts = 0
+                    speed_click_attempts = 0
+                if state != "photo_success":
+                    photo_close_attempts = 0
+                if state != "phone_menu":
+                    phone_close_attempts = 0
+                if state != "world":
+                    stall_anchor_im = None
+                    unmoved_blind_streak = 0
+                    peel_attempted_for_anchor = False
+                    backoff_attempted_for_anchor = False
+                    freeze_streak = 0
+                    freeze_turn_seen = False
+                    prev_turn_err = None
+                    prev_desired_hdg = None
                     f_press_streak = 0
                     f_anchor_im = None
                     f_cooldown_steps = 0
 
-                if info["has_f"] and not ignore_f:
-                    if f_anchor_im is None:
-                        f_anchor_im = im
-                    f_press_streak += 1
-                    cli.key_hold("f", hold_ms=100, post_ms=600)
-                    action_taken = f"press_f({f_txt[:20]})"
+                if state == "dialogue_confirm":
+                    if skip_clicks >= MAX_SKIP_CLICKS:
+                        stop_reason = "max-skip-clicks"
+                        break
+                    cx, cy = info["confirm"]["click_xy"]
+                    cli.click_at(cx, cy, post_ms=1200)
+                    skip_clicks += 1
+                    ui_stuck = 0
+                    stall_streak = 0
+                    action_taken = f"click_confirm({cx},{cy})"
                     last_action = action_taken
-                    if f_press_streak == 1:
-                        stall_streak = 0
-                        unmoved_blind_streak = 0
-                        stall_anchor_im = None
-                        peel_attempted_for_anchor = False
-                        freeze_streak = 0
-                    if delta >= STALL_DELTA_MIN:
-                        freeze_turn_seen = False
+                    cli.note(action_taken, state=state, reason="dialogue skip confirm popup")
+
+                elif state == "dialogue_skip" and not args.no_skip:
+                    if skip_clicks >= MAX_SKIP_CLICKS:
+                        stop_reason = "max-skip-clicks"
+                        break
+                    cx, cy = info["skip"]["click_xy"]
+                    cfx, cfy = ui_coords.ref_to_client(*CONFIRM_BTN_REF, im.size[0], im.size[1])
+                    cli.click_at(cx, cy, post_ms=900)
+                    cli.click_at(cfx, cfy, post_ms=1200)
+                    skip_clicks += 1
+                    ui_stuck = 0
+                    stall_streak = 0
+                    action_taken = f"click_skip_and_confirm({cx},{cy}->{cfx},{cfy})"
+                    last_action = action_taken
+                    _snap("skip_click")
+                    cli.note(action_taken, state=state, reason=f"score={info['skip']['score']}")
+
+                elif state == "combat":
+                    ui_stuck = 0
+                    stall_streak = 0
+                    cw, ch = im.size
+                    comb = info["combat"]
+                    now_mono = time.monotonic()
+                    auto_flag = comb.get("auto_battle")
+                    speed_flag = comb.get("speed_2x")
+                    auto_off_streak = auto_off_streak + 1 if auto_flag is False else 0
+                    speed_off_streak = speed_off_streak + 1 if speed_flag is False else 0
+                    auto_cd_rem = max(0.0, COMBAT_TOGGLE_COOLDOWN_S - (now_mono - last_auto_click_at))
+                    speed_cd_rem = max(0.0, COMBAT_TOGGLE_COOLDOWN_S - (now_mono - last_speed_click_at))
+                    # Each toggle may be clicked at most MAX_COMBAT_TOGGLE_ATTEMPTS per
+                    # combat encounter: click -> confirm via screenshots (the per-frame
+                    # `auto_battle`/`speed_2x` flags) -> at most one retry if still off.
+                    # Once the attempt budget is exhausted, never click again (clicking an
+                    # already-on toggle would turn it OFF).
+                    auto_clickable = (
+                        auto_flag is False
+                        and auto_click_attempts < MAX_COMBAT_TOGGLE_ATTEMPTS
+                        and auto_off_streak >= COMBAT_TOGGLE_CONFIRM_FRAMES
+                    )
+                    speed_clickable = (
+                        speed_flag is False
+                        and speed_click_attempts < MAX_COMBAT_TOGGLE_ATTEMPTS
+                        and speed_off_streak >= COMBAT_TOGGLE_CONFIRM_FRAMES
+                    )
+                    note_reason: str | None = None
+                    if auto_clickable and auto_cd_rem <= 0.0:
+                        ax, ay = ui_coords.ref_to_client(*ui_coords.get_ui_point("combat_auto_battle", (2305, 70)), cw, ch)
+                        cli.click_at(ax, ay, post_ms=300)
+                        last_auto_click_at = now_mono
+                        auto_click_attempts += 1
+                        action_taken = (
+                            f"enable_auto_battle({ax},{ay},attempt={auto_click_attempts}/{MAX_COMBAT_TOGGLE_ATTEMPTS})"
+                        )
+                    elif speed_clickable and speed_cd_rem <= 0.0:
+                        sx, sy = ui_coords.ref_to_client(*ui_coords.get_ui_point("combat_speed_2x", (2180, 70)), cw, ch)
+                        cli.click_at(sx, sy, post_ms=300)
+                        last_speed_click_at = now_mono
+                        speed_click_attempts += 1
+                        action_taken = (
+                            f"enable_speed_2x({sx},{sy},attempt={speed_click_attempts}/{MAX_COMBAT_TOGGLE_ATTEMPTS})"
+                        )
+                    else:
+                        time.sleep(2.0)
+                        action_taken = "wait_combat"
+                        if auto_flag is False:
+                            if auto_off_streak < COMBAT_TOGGLE_CONFIRM_FRAMES:
+                                note_reason = f"confirm_auto:{auto_off_streak}/{COMBAT_TOGGLE_CONFIRM_FRAMES}"
+                            elif auto_click_attempts >= MAX_COMBAT_TOGGLE_ATTEMPTS:
+                                note_reason = (
+                                    f"exhausted_auto:{auto_click_attempts}/{MAX_COMBAT_TOGGLE_ATTEMPTS}"
+                                    "(toggle stays off; needs human)"
+                                )
+                            else:
+                                note_reason = f"cooldown_auto:{auto_cd_rem:.1f}s"
+                        elif speed_flag is False:
+                            if speed_off_streak < COMBAT_TOGGLE_CONFIRM_FRAMES:
+                                note_reason = f"confirm_speed:{speed_off_streak}/{COMBAT_TOGGLE_CONFIRM_FRAMES}"
+                            elif speed_click_attempts >= MAX_COMBAT_TOGGLE_ATTEMPTS:
+                                note_reason = (
+                                    f"exhausted_speed:{speed_click_attempts}/{MAX_COMBAT_TOGGLE_ATTEMPTS}"
+                                    "(toggle stays off; needs human)"
+                                )
+                            else:
+                                note_reason = f"cooldown_speed:{speed_cd_rem:.1f}s"
+                    last_action = action_taken
+                    cli.note(action_taken, state=state, **({"reason": note_reason} if note_reason else {}))
+
+                elif state == "world":
+                    ui_stuck = 0
+                    last_auto_click_at = -1e9
+                    last_speed_click_at = -1e9
+                    if info["has_f"]:
+                        f_txt = obs_mod.ocr_f_prompt_text(im) or ""
+                        blocked, kw = ui_coords.is_blocked_text(f_txt)
+                        if blocked:
+                            stop_reason = f"blocked-f-prompt:{kw}"
+                            cli.note("safety_stop", state=state, reason=stop_reason)
+                            break
+                        # Real minimap displacement means we left the previous prompt
+                        # (possibly entering a new one); clear the loop guard.
+                        if f_anchor_im is not None:
+                            f_mm = _minimap_motion_px(f_anchor_im, im)
+                            if f_mm is not None and f_mm[0] >= MINIMAP_MOVE_RESET_PX:
+                                f_press_streak = 0
+                                f_anchor_im = None
+                                f_cooldown_steps = 0
+                        ignore_f = False
+                        if f_cooldown_steps > 0:
+                            f_cooldown_steps -= 1
+                            ignore_f = True
+                            cli.note(
+                                "f_loop_cooldown",
+                                state=state,
+                                reason=f"skip_f remaining={f_cooldown_steps}/{F_LOOP_COOLDOWN_STEPS} txt={f_txt[:20]}",
+                            )
+                        elif f_press_streak >= F_LOOP_MAX_PRESSES:
+                            prev_streak = f_press_streak
+                            f_press_streak = 0
+                            f_cooldown_steps = max(0, F_LOOP_COOLDOWN_STEPS - 1)
+                            ignore_f = True
+                            cli.note(
+                                "f_loop_cooldown",
+                                state=state,
+                                reason=(
+                                    f"triggered after {prev_streak} presses; "
+                                    f"skip_f remaining={f_cooldown_steps}/{F_LOOP_COOLDOWN_STEPS} txt={f_txt[:20]}"
+                                ),
+                            )
+                    else:
+                        ignore_f = True
+                        f_press_streak = 0
+                        f_anchor_im = None
+                        f_cooldown_steps = 0
+
+                    if info["has_f"] and not ignore_f:
+                        if f_anchor_im is None:
+                            f_anchor_im = im
+                        f_press_streak += 1
+                        cli.key_hold("f", hold_ms=100, post_ms=600)
+                        action_taken = f"press_f({f_txt[:20]})"
+                        last_action = action_taken
+                        if f_press_streak == 1:
+                            stall_streak = 0
+                            unmoved_blind_streak = 0
+                            stall_anchor_im = None
+                            peel_attempted_for_anchor = False
+                            backoff_attempted_for_anchor = False
+                            freeze_streak = 0
+                        if delta >= STALL_DELTA_MIN:
+                            freeze_turn_seen = False
+                        cli.note(
+                            action_taken,
+                            state=state,
+                            reason=f"interact prompt detected ({f_press_streak}/{F_LOOP_MAX_PRESSES})",
+                        )
+                    else:
+                        if not navigation_started:
+                            cli.key_hold("v", hold_ms=100, post_ms=600)
+                            navigation_started = True
+                            action_taken = "press_v_navigation"
+                            last_action = action_taken
+                            cli.note(action_taken, state=state, reason="prefer in-game quest navigation")
+                            prev_im = None
+                            continue
+
+                        target = detect_minimap_gold_target(im)
+                        target_dist = (
+                            math.hypot(target[0] - mp.MM_CENTER[0], target[1] - mp.MM_CENTER[1])
+                            if target is not None
+                            else None
+                        )
+                        if (
+                            not getattr(args, "no_initial_map_goto", False)
+                            and not initial_map_checked
+                            and (target_dist is None or target_dist >= INITIAL_MAP_GOTO_DIST_PX)
+                        ):
+                            initial_map_checked = True
+                            dist_lbl = f"{target_dist:.1f}" if target_dist is not None else "off"
+                            cli.note("initial_map_goto", state=state, reason=f"start dist={dist_lbl}")
+                            rec = tp.teleport_via_quest_goto(backend="pc_bridge", pc_client=cli)
+                            if not rec.get("ok"):
+                                try:
+                                    post_st = classify_pc_state(cli.capture_pil_image())["state"]
+                                    if post_st != "world":
+                                        cli.key_hold("esc", hold_ms=80, post_ms=450)
+                                except Exception:
+                                    pass
+                            action_taken = f"initial_map_goto({rec.get('reason')})"
+                            last_action = action_taken
+                            cli.note(action_taken, state=state, reason=f"ok={rec.get('ok')} dist={dist_lbl}")
+                            prev_im = None
+                            stall_anchor_im = None
+                            stall_streak = 0
+                            unmoved_blind_streak = 0
+                            peel_attempted_for_anchor = False
+                            backoff_attempted_for_anchor = False
+                            freeze_streak = 0
+                            freeze_turn_seen = False
+                            prev_turn_err = None
+                            prev_desired_hdg = None
+                            continue
+
+                        if not initial_map_checked and target_dist is not None and target_dist < INITIAL_MAP_GOTO_DIST_PX:
+                            initial_map_checked = True
+
+                        mm_note = "mm=init"
+                        mm_readable = False
+                        if stall_anchor_im is None:
+                            stall_anchor_im = im
+                            if delta < STALL_DELTA_MIN and prev_im is not None:
+                                stall_streak += 1
+                                freeze_streak += 1
+                                _snap("stall")
+                                mm_note = f"mm=none,delta={delta:.2f}"
+                            else:
+                                freeze_streak = 0
+                                freeze_turn_seen = False
+                        elif last_action and last_action.startswith("unstuck_peel("):
+                            stall_anchor_im = im
+                            unmoved_blind_streak = 0
+                            mm_note = "mm=peel_rebase"
+                        else:
+                            mm = _minimap_motion_px(stall_anchor_im, im)
+                            if mm is not None:
+                                mm_readable = True
+                                moved_px, mm_resp = mm
+                                unmoved_blind_streak = 0
+                                freeze_streak = 0
+                                # mm readable but terrain frozen in place still counts as
+                                # "turned without the world changing" for the teleport-fail
+                                # guard below; only real motion or a changed frame clears it.
+                                if moved_px >= MINIMAP_MOVE_RESET_PX or delta >= STALL_DELTA_MIN:
+                                    freeze_turn_seen = False
+                                if moved_px >= MINIMAP_MOVE_RESET_PX:
+                                    stall_anchor_im = im
+                                    stall_streak = 0
+                                    peel_attempted_for_anchor = False
+                                    backoff_attempted_for_anchor = False
+                                else:
+                                    stall_streak += 1
+                                    _snap("stall")
+                                mm_note = f"mm={moved_px:.1f}px@{mm_resp:.2f}"
+                            else:
+                                unmoved_blind_streak += 1
+                                if delta < STALL_DELTA_MIN or unmoved_blind_streak >= MINIMAP_BLIND_LIMIT:
+                                    stall_streak += 1
+                                    _snap("stall")
+                                if delta < STALL_DELTA_MIN:
+                                    freeze_streak += 1
+                                else:
+                                    freeze_streak = 0
+                                    freeze_turn_seen = False
+                                mm_note = f"mm=none({unmoved_blind_streak}),delta={delta:.2f}"
+
+                        if freeze_streak >= CAPTURE_FREEZE_STREAK_LIMIT and freeze_turn_seen:
+                            freeze_streak = 0
+                            freeze_turn_seen = False
+                            cli.note(
+                                "capture_freeze_detected",
+                                state=state,
+                                reason=f"{mm_note} attempting focus+esc recovery",
+                            )
+                            still_frozen, rec_delta = _capture_freeze_recovery_check(cli, im)
+                            if still_frozen:
+                                stop_reason = "capture-frozen"
+                                _snap("capture_frozen")
+                                cli.note(
+                                    "capture_frozen_stop",
+                                    state=state,
+                                    reason=f"recovery delta={rec_delta:.2f} capture frozen; clean stop",
+                                )
+                                break
+                            cli.note(
+                                "capture_freeze_recovered",
+                                state=state,
+                                reason=f"recovery delta={rec_delta:.2f}",
+                            )
+                            prev_im = None
+                            continue
+
+                        if stall_streak >= MAX_STALL_STREAK:
+                            if recoveries >= MAX_RECOVERIES:
+                                stop_reason = "stall-limit"
+                                break
+                            recoveries += 1
+                            stall_streak = 0
+                            unmoved_blind_streak = 0
+                            stall_anchor_im = None
+                            peel_attempted_for_anchor = False
+                            backoff_attempted_for_anchor = False
+                            prev_turn_err = None
+                            prev_desired_hdg = None
+                            cli.note("recover_quest_goto", state=state, reason=f"stall attempt {recoveries}/{MAX_RECOVERIES} {mm_note}")
+                            rec = tp.teleport_via_quest_goto(backend="pc_bridge", pc_client=cli)
+                            if rec.get("ok"):
+                                action_taken = "teleport_quest_goto_ok"
+                            else:
+                                if freeze_turn_seen:
+                                    # Turns kept yielding identical frames: capture is
+                                    # frozen. Never peel blind; try one recovery, else stop.
+                                    still_frozen, rec_delta = _capture_freeze_recovery_check(cli, im)
+                                    freeze_streak = 0
+                                    freeze_turn_seen = False
+                                    if still_frozen:
+                                        stop_reason = "capture-frozen"
+                                        _snap("capture_frozen")
+                                        cli.note(
+                                            "capture_frozen_stop",
+                                            state=state,
+                                            reason=f"post-teleport delta={rec_delta:.2f} capture frozen; clean stop",
+                                        )
+                                        break
+                                    cli.note(
+                                        "capture_freeze_recovered",
+                                        state=state,
+                                        reason=f"post-teleport delta={rec_delta:.2f}",
+                                    )
+                                try:
+                                    post_st = classify_pc_state(cli.capture_pil_image())["state"]
+                                    if post_st != "world":
+                                        cli.key_hold("esc", hold_ms=80, post_ms=450)
+                                except Exception:
+                                    pass
+                                cli.key_hold("s+shift", hold_ms=UNSTUCK_BACKOFF_HOLD_MS, post_ms=150)
+                                nav_pc_bridge._turn_deg(cli, UNSTUCK_BACKOFF_TURN_DEG * peel_dir, px_per_deg)
+                                freeze_turn_seen = True
+                                peel_dir = -peel_dir
+                                action_taken = f"unstuck_back_turn({rec.get('reason')})"
+                            last_action = action_taken
+                            cli.note(action_taken, state=state)
+                        elif stall_streak == PEEL_STALL_STREAK and not peel_attempted_for_anchor:
+                            peel_attempted_for_anchor = True
+                            _snap(f"peel_{'R' if peel_dir > 0 else 'L'}")
+                            cli.key_hold("s", hold_ms=700, post_ms=150)
+                            nav_pc_bridge._turn_deg(cli, 90.0 * peel_dir, px_per_deg)
+                            freeze_turn_seen = True
+                            cli.key_hold("w+shift", hold_ms=900, post_ms=150)
+                            action_taken = f"unstuck_peel(dir={'R' if peel_dir > 0 else 'L'})"
+                            peel_dir = -peel_dir
+                            prev_turn_err = None
+                            prev_desired_hdg = None
+                            last_action = action_taken
+                            cli.note(action_taken, state=state, reason=f"{mm_note} stall={stall_streak}")
+                        elif (
+                            stall_streak == UNSTUCK_BACKOFF_STALL_STREAK
+                            and peel_attempted_for_anchor
+                            and not backoff_attempted_for_anchor
+                            and mm_readable
+                            and delta >= STALL_DELTA_MIN
+                        ):
+                            # Big reverse + wide turn to escape V-shaped corners (tree roots/pillars).
+                            # Guarded by mm_readable & delta >= STALL_DELTA_MIN so capture freezes
+                            # never blindly reverse.
+                            backoff_attempted_for_anchor = True
+                            dir_lbl = "R" if peel_dir > 0 else "L"
+                            _snap(f"backoff_{dir_lbl}")
+                            cli.key_hold("s+shift", hold_ms=UNSTUCK_BACKOFF_HOLD_MS, post_ms=150)
+                            nav_pc_bridge._turn_deg(cli, UNSTUCK_BACKOFF_TURN_DEG * peel_dir, px_per_deg)
+                            freeze_turn_seen = True
+                            peel_dir = -peel_dir
+                            prev_turn_err = None
+                            prev_desired_hdg = None
+                            action_taken = f"unstuck_backoff(dir={dir_lbl},deg={UNSTUCK_BACKOFF_TURN_DEG:.0f})"
+                            last_action = action_taken
+                            cli.note(action_taken, state=state, reason=f"{mm_note} stall={stall_streak}")
+                        else:
+                            use_screen_diamond = not getattr(args, "no_screen_diamond", False)
+                            desired_hdg = None
+                            plan_note = "no_target_forward"
+                            turn_note = ""
+                            if target is not None:
+                                plan, _ = mp.plan_from_pil(im, target=target, snap_radius=PLAN_SNAP_RADIUS, render_diag=False)
+                                segs = plan.get("segments") or []
+                                if segs:
+                                    desired_hdg = float(segs[0]["heading_deg"])
+                                    plan_note = f"astar_hdg={desired_hdg:.1f}"
+                                else:
+                                    ox = target[0] - mp.MM_CENTER[0]
+                                    oy = target[1] - mp.MM_CENTER[1]
+                                    desired_hdg = (math.degrees(math.atan2(ox, -oy)) + 360.0) % 360.0
+                                    plan_note = f"fallback_hdg={desired_hdg:.1f}"
+                                step_turn = 0.0
+                                if desired_hdg is not None:
+                                    cur = info["camera_deg"] if info["camera_deg"] >= 0 and info["camera_snr"] >= 4.0 else info["heading_deg"]
+                                    if cur >= 0:
+                                        err = nav_pc_bridge._angle_diff_deg(cur, desired_hdg)
+                                        step_turn, turn_scale = _compute_damped_turn(
+                                            err, desired_hdg, prev_turn_err, prev_desired_hdg, turn_scale
+                                        )
+                                        prev_turn_err = err
+                                        prev_desired_hdg = desired_hdg
+                                        adapt_note = ""
+                                        if step_turn != 0.0:
+                                            nav_pc_bridge._turn_deg(cli, step_turn, px_per_deg)
+                                            freeze_turn_seen = True
+                                            if info["camera_deg"] >= 0 and info["camera_snr"] >= 4.0:
+                                                px_per_deg, adapt_note = _verify_turn_overshoot(
+                                                    cli, step_turn, info["camera_deg"], px_per_deg
+                                                )
+                                        turn_note = f" err={err:.1f} turn={step_turn:.1f} ts={turn_scale:.2f}{adapt_note}"
+                                # Conservative near-range alignment assist when minimap is already inside deadband.
+                                if (
+                                    use_screen_diamond
+                                    and step_turn == 0.0
+                                    and target_dist is not None
+                                    and target_dist <= SCREEN_DIAMOND_ASSIST_DIST_PX
+                                ):
+                                    sd = detect_screen_quest_diamond(im)
+                                    if sd.get("found"):
+                                        sd_nudge = _compute_screen_diamond_turn(
+                                            sd["offset_x_norm"],
+                                            gain=SCREEN_DIAMOND_ASSIST_GAIN,
+                                            max_turn_deg=SCREEN_DIAMOND_ASSIST_MAX_TURN_DEG,
+                                        )
+                                        if sd_nudge != 0.0:
+                                            nav_pc_bridge._turn_deg(cli, sd_nudge, px_per_deg)
+                                            freeze_turn_seen = True
+                                            adapt_note = ""
+                                            if info["camera_deg"] >= 0 and info["camera_snr"] >= 4.0:
+                                                px_per_deg, adapt_note = _verify_turn_overshoot(
+                                                    cli, sd_nudge, info["camera_deg"], px_per_deg
+                                                )
+                                            plan_note = f"{plan_note}+sd_assist"
+                                            turn_note = (
+                                                f"{turn_note} sd_off={sd['offset_x_norm']:+.2f}"
+                                                f" sd_turn={sd_nudge:.1f} sd_conf={sd['confidence']:.2f}{adapt_note}"
+                                            )
+                            elif use_screen_diamond:
+                                sd = detect_screen_quest_diamond(im)
+                                if sd.get("found"):
+                                    prev_turn_err = None
+                                    prev_desired_hdg = None
+                                    sd_turn = _compute_screen_diamond_turn(sd["offset_x_norm"])
+                                    adapt_note = ""
+                                    if sd_turn != 0.0:
+                                        nav_pc_bridge._turn_deg(cli, sd_turn, px_per_deg)
+                                        freeze_turn_seen = True
+                                        if info["camera_deg"] >= 0 and info["camera_snr"] >= 4.0:
+                                            px_per_deg, adapt_note = _verify_turn_overshoot(
+                                                cli, sd_turn, info["camera_deg"], px_per_deg
+                                            )
+                                    plan_note = (
+                                        f"screen_diamond(off={sd['offset_x_norm']:+.2f},"
+                                        f"conf={sd['confidence']:.2f})"
+                                    )
+                                    turn_note = f" sd_turn={sd_turn:.1f}{adapt_note}"
+                            cli.key_hold("w+shift", hold_ms=800, post_ms=150)
+                            action_taken = f"nav_sprint({plan_note})"
+                            last_action = action_taken
+                            cli.note(action_taken, state=state, reason=f"{mm_note} delta={delta:.2f} stall={stall_streak}{turn_note}")
+
+                elif state == "photo_success" and photo_close_attempts < 1:
+                    photo_close_attempts += 1
+                    cx, cy = info["photo"]["click_xy"]
+                    cli.click_at(cx, cy, post_ms=700)
+                    stall_streak = 0
+                    action_taken = f"close_photo_popup({cx},{cy})"
+                    last_action = action_taken
                     cli.note(
                         action_taken,
                         state=state,
-                        reason=f"interact prompt detected ({f_press_streak}/{F_LOOP_MAX_PRESSES})",
+                        reason=f"text={info['photo'].get('text', '')} score={info['photo'].get('score', 0.0)}",
                     )
-                else:
-                    if not navigation_started:
-                        cli.key_hold("v", hold_ms=100, post_ms=600)
-                        navigation_started = True
-                        action_taken = "press_v_navigation"
-                        last_action = action_taken
-                        cli.note(action_taken, state=state, reason="prefer in-game quest navigation")
-                        prev_im = None
-                        continue
 
-                    target = detect_minimap_gold_target(im)
-                    target_dist = (
-                        math.hypot(target[0] - mp.MM_CENTER[0], target[1] - mp.MM_CENTER[1])
-                        if target is not None
-                        else None
+                elif (
+                    state == "phone_menu"
+                    and phone_close_attempts < PHONE_CLOSE_MAX_ATTEMPTS
+                    and (time.monotonic() - last_phone_close_at) >= PHONE_CLOSE_COOLDOWN_S
+                ):
+                    phone_close_attempts += 1
+                    last_phone_close_at = time.monotonic()
+                    cli.key_hold("esc", hold_ms=100, post_ms=700)
+                    stall_streak = 0
+                    action_taken = "close_phone_menu"
+                    last_action = action_taken
+                    matched = ",".join((info.get("phone") or {}).get("matched") or [])
+                    cli.note(action_taken, state=state, reason=f"matched={matched}")
+
+                elif state == "puzzle_ui":
+                    pinfo = info.get("puzzle") or {}
+                    label = str(pinfo.get("label") or "unknown")
+                    stop_reason = f"needs-human-puzzle:{label}"
+                    last_action = f"pause_puzzle({label})"
+                    _snap("puzzle_needs_human")
+                    try:
+                        cli.note(
+                            "needs_human_puzzle",
+                            state=state,
+                            reason=f"{stop_reason} matched={','.join(pinfo.get('matched') or [])}",
+                        )
+                    except Exception:
+                        pass
+                    write_agent_notify(
+                        notify_file,
+                        decision="auto_story paused: needs human",
+                        reason=stop_reason,
+                        extra={
+                            "event": "needs_human_puzzle",
+                            "label": label,
+                            "matched": list(pinfo.get("matched") or []),
+                            "steps_run": steps_run,
+                        },
                     )
-                    if (
-                        not getattr(args, "no_initial_map_goto", False)
-                        and not initial_map_checked
-                        and (target_dist is None or target_dist >= INITIAL_MAP_GOTO_DIST_PX)
-                    ):
-                        initial_map_checked = True
-                        dist_lbl = f"{target_dist:.1f}" if target_dist is not None else "off"
-                        cli.note("initial_map_goto", state=state, reason=f"start dist={dist_lbl}")
-                        rec = tp.teleport_via_quest_goto(backend="pc_bridge", pc_client=cli)
-                        if not rec.get("ok"):
-                            try:
-                                post_st = classify_pc_state(cli.capture_pil_image())["state"]
-                                if post_st != "world":
-                                    cli.key_hold("esc", hold_ms=80, post_ms=450)
-                            except Exception:
-                                pass
-                        action_taken = f"initial_map_goto({rec.get('reason')})"
-                        last_action = action_taken
-                        cli.note(action_taken, state=state, reason=f"ok={rec.get('ok')} dist={dist_lbl}")
-                        prev_im = None
-                        stall_anchor_im = None
-                        stall_streak = 0
-                        unmoved_blind_streak = 0
-                        peel_attempted_for_anchor = False
-                        freeze_streak = 0
-                        freeze_turn_seen = False
-                        prev_turn_err = None
-                        prev_desired_hdg = None
-                        continue
-
-                    if not initial_map_checked and target_dist is not None and target_dist < INITIAL_MAP_GOTO_DIST_PX:
-                        initial_map_checked = True
-
-                    mm_note = "mm=init"
-                    if stall_anchor_im is None:
-                        stall_anchor_im = im
-                        if delta < STALL_DELTA_MIN and prev_im is not None:
-                            stall_streak += 1
-                            freeze_streak += 1
-                            _snap("stall")
-                            mm_note = f"mm=none,delta={delta:.2f}"
-                        else:
-                            freeze_streak = 0
-                            freeze_turn_seen = False
-                    elif last_action and last_action.startswith("unstuck_peel("):
-                        stall_anchor_im = im
-                        unmoved_blind_streak = 0
-                        mm_note = "mm=peel_rebase"
-                    else:
-                        mm = _minimap_motion_px(stall_anchor_im, im)
-                        if mm is not None:
-                            moved_px, mm_resp = mm
-                            unmoved_blind_streak = 0
-                            freeze_streak = 0
-                            # mm readable but terrain frozen in place still counts as
-                            # "turned without the world changing" for the teleport-fail
-                            # guard below; only real motion or a changed frame clears it.
-                            if moved_px >= MINIMAP_MOVE_RESET_PX or delta >= STALL_DELTA_MIN:
-                                freeze_turn_seen = False
-                            if moved_px >= MINIMAP_MOVE_RESET_PX:
-                                stall_anchor_im = im
-                                stall_streak = 0
-                                peel_attempted_for_anchor = False
-                            else:
-                                stall_streak += 1
-                                _snap("stall")
-                            mm_note = f"mm={moved_px:.1f}px@{mm_resp:.2f}"
-                        else:
-                            unmoved_blind_streak += 1
-                            if delta < STALL_DELTA_MIN or unmoved_blind_streak >= MINIMAP_BLIND_LIMIT:
-                                stall_streak += 1
-                                _snap("stall")
-                            if delta < STALL_DELTA_MIN:
-                                freeze_streak += 1
-                            else:
-                                freeze_streak = 0
-                                freeze_turn_seen = False
-                            mm_note = f"mm=none({unmoved_blind_streak}),delta={delta:.2f}"
-
-                    if freeze_streak >= CAPTURE_FREEZE_STREAK_LIMIT and freeze_turn_seen:
-                        freeze_streak = 0
-                        freeze_turn_seen = False
-                        cli.note(
-                            "capture_freeze_detected",
-                            state=state,
-                            reason=f"{mm_note} attempting focus+esc recovery",
-                        )
-                        still_frozen, rec_delta = _capture_freeze_recovery_check(cli, im)
-                        if still_frozen:
-                            stop_reason = "capture-frozen"
-                            _snap("capture_frozen")
-                            cli.note(
-                                "capture_frozen_stop",
-                                state=state,
-                                reason=f"recovery delta={rec_delta:.2f} capture frozen; clean stop",
-                            )
-                            break
-                        cli.note(
-                            "capture_freeze_recovered",
-                            state=state,
-                            reason=f"recovery delta={rec_delta:.2f}",
-                        )
-                        prev_im = None
-                        continue
-
-                    if stall_streak >= MAX_STALL_STREAK:
-                        if recoveries >= MAX_RECOVERIES:
-                            stop_reason = "stall-limit"
-                            break
-                        recoveries += 1
-                        stall_streak = 0
-                        unmoved_blind_streak = 0
-                        stall_anchor_im = None
-                        peel_attempted_for_anchor = False
-                        prev_turn_err = None
-                        prev_desired_hdg = None
-                        cli.note("recover_quest_goto", state=state, reason=f"stall attempt {recoveries}/{MAX_RECOVERIES} {mm_note}")
-                        rec = tp.teleport_via_quest_goto(backend="pc_bridge", pc_client=cli)
-                        if rec.get("ok"):
-                            action_taken = "teleport_quest_goto_ok"
-                        else:
-                            if freeze_turn_seen:
-                                # Turns kept yielding identical frames: capture is
-                                # frozen. Never peel blind; try one recovery, else stop.
-                                still_frozen, rec_delta = _capture_freeze_recovery_check(cli, im)
-                                freeze_streak = 0
-                                freeze_turn_seen = False
-                                if still_frozen:
-                                    stop_reason = "capture-frozen"
-                                    _snap("capture_frozen")
-                                    cli.note(
-                                        "capture_frozen_stop",
-                                        state=state,
-                                        reason=f"post-teleport delta={rec_delta:.2f} capture frozen; clean stop",
-                                    )
-                                    break
-                                cli.note(
-                                    "capture_freeze_recovered",
-                                    state=state,
-                                    reason=f"post-teleport delta={rec_delta:.2f}",
-                                )
-                            try:
-                                post_st = classify_pc_state(cli.capture_pil_image())["state"]
-                                if post_st != "world":
-                                    cli.key_hold("esc", hold_ms=80, post_ms=450)
-                            except Exception:
-                                pass
-                            cli.key_hold("s", hold_ms=800, post_ms=150)
-                            nav_pc_bridge._turn_deg(cli, 110.0 * peel_dir, px_per_deg)
-                            freeze_turn_seen = True
-                            peel_dir = -peel_dir
-                            action_taken = f"unstuck_back_turn({rec.get('reason')})"
-                        last_action = action_taken
-                        cli.note(action_taken, state=state)
-                    elif stall_streak == PEEL_STALL_STREAK and not peel_attempted_for_anchor:
-                        peel_attempted_for_anchor = True
-                        _snap(f"peel_{'R' if peel_dir > 0 else 'L'}")
-                        cli.key_hold("s", hold_ms=700, post_ms=150)
-                        nav_pc_bridge._turn_deg(cli, 90.0 * peel_dir, px_per_deg)
-                        freeze_turn_seen = True
-                        cli.key_hold("w+shift", hold_ms=900, post_ms=150)
-                        action_taken = f"unstuck_peel(dir={'R' if peel_dir > 0 else 'L'})"
-                        peel_dir = -peel_dir
-                        prev_turn_err = None
-                        prev_desired_hdg = None
-                        last_action = action_taken
-                        cli.note(action_taken, state=state, reason=f"{mm_note} stall={stall_streak}")
-                    else:
-                        use_screen_diamond = not getattr(args, "no_screen_diamond", False)
-                        desired_hdg = None
-                        plan_note = "no_target_forward"
-                        turn_note = ""
-                        if target is not None:
-                            plan, _ = mp.plan_from_pil(im, target=target, snap_radius=PLAN_SNAP_RADIUS, render_diag=False)
-                            segs = plan.get("segments") or []
-                            if segs:
-                                desired_hdg = float(segs[0]["heading_deg"])
-                                plan_note = f"astar_hdg={desired_hdg:.1f}"
-                            else:
-                                ox = target[0] - mp.MM_CENTER[0]
-                                oy = target[1] - mp.MM_CENTER[1]
-                                desired_hdg = (math.degrees(math.atan2(ox, -oy)) + 360.0) % 360.0
-                                plan_note = f"fallback_hdg={desired_hdg:.1f}"
-                            step_turn = 0.0
-                            if desired_hdg is not None:
-                                cur = info["camera_deg"] if info["camera_deg"] >= 0 and info["camera_snr"] >= 4.0 else info["heading_deg"]
-                                if cur >= 0:
-                                    err = nav_pc_bridge._angle_diff_deg(cur, desired_hdg)
-                                    step_turn, turn_scale = _compute_damped_turn(
-                                        err, desired_hdg, prev_turn_err, prev_desired_hdg, turn_scale
-                                    )
-                                    prev_turn_err = err
-                                    prev_desired_hdg = desired_hdg
-                                    adapt_note = ""
-                                    if step_turn != 0.0:
-                                        nav_pc_bridge._turn_deg(cli, step_turn, px_per_deg)
-                                        freeze_turn_seen = True
-                                        if info["camera_deg"] >= 0 and info["camera_snr"] >= 4.0:
-                                            px_per_deg, adapt_note = _verify_turn_overshoot(
-                                                cli, step_turn, info["camera_deg"], px_per_deg
-                                            )
-                                    turn_note = f" err={err:.1f} turn={step_turn:.1f} ts={turn_scale:.2f}{adapt_note}"
-                            # Conservative near-range alignment assist when minimap is already inside deadband.
-                            if (
-                                use_screen_diamond
-                                and step_turn == 0.0
-                                and target_dist is not None
-                                and target_dist <= SCREEN_DIAMOND_ASSIST_DIST_PX
-                            ):
-                                sd = detect_screen_quest_diamond(im)
-                                if sd.get("found"):
-                                    sd_nudge = _compute_screen_diamond_turn(
-                                        sd["offset_x_norm"],
-                                        gain=SCREEN_DIAMOND_ASSIST_GAIN,
-                                        max_turn_deg=SCREEN_DIAMOND_ASSIST_MAX_TURN_DEG,
-                                    )
-                                    if sd_nudge != 0.0:
-                                        nav_pc_bridge._turn_deg(cli, sd_nudge, px_per_deg)
-                                        freeze_turn_seen = True
-                                        adapt_note = ""
-                                        if info["camera_deg"] >= 0 and info["camera_snr"] >= 4.0:
-                                            px_per_deg, adapt_note = _verify_turn_overshoot(
-                                                cli, sd_nudge, info["camera_deg"], px_per_deg
-                                            )
-                                        plan_note = f"{plan_note}+sd_assist"
-                                        turn_note = (
-                                            f"{turn_note} sd_off={sd['offset_x_norm']:+.2f}"
-                                            f" sd_turn={sd_nudge:.1f} sd_conf={sd['confidence']:.2f}{adapt_note}"
-                                        )
-                        elif use_screen_diamond:
-                            sd = detect_screen_quest_diamond(im)
-                            if sd.get("found"):
-                                prev_turn_err = None
-                                prev_desired_hdg = None
-                                sd_turn = _compute_screen_diamond_turn(sd["offset_x_norm"])
-                                adapt_note = ""
-                                if sd_turn != 0.0:
-                                    nav_pc_bridge._turn_deg(cli, sd_turn, px_per_deg)
-                                    freeze_turn_seen = True
-                                    if info["camera_deg"] >= 0 and info["camera_snr"] >= 4.0:
-                                        px_per_deg, adapt_note = _verify_turn_overshoot(
-                                            cli, sd_turn, info["camera_deg"], px_per_deg
-                                        )
-                                plan_note = (
-                                    f"screen_diamond(off={sd['offset_x_norm']:+.2f},"
-                                    f"conf={sd['confidence']:.2f})"
-                                )
-                                turn_note = f" sd_turn={sd_turn:.1f}{adapt_note}"
-                        cli.key_hold("w+shift", hold_ms=800, post_ms=150)
-                        action_taken = f"nav_sprint({plan_note})"
-                        last_action = action_taken
-                        cli.note(action_taken, state=state, reason=f"{mm_note} delta={delta:.2f} stall={stall_streak}{turn_note}")
-
-            elif state == "photo_success" and photo_close_attempts < 1:
-                photo_close_attempts += 1
-                cx, cy = info["photo"]["click_xy"]
-                cli.click_at(cx, cy, post_ms=700)
-                stall_streak = 0
-                action_taken = f"close_photo_popup({cx},{cy})"
-                last_action = action_taken
-                cli.note(
-                    action_taken,
-                    state=state,
-                    reason=f"text={info['photo'].get('text', '')} score={info['photo'].get('score', 0.0)}",
-                )
-
-            else:
-                # ui_or_dialogue (also photo_success fallback after close click fails)
-                if delta < 1.2:
-                    ui_stuck += 1
-                    _snap("ui_stuck")
-                else:
-                    ui_stuck = 0
-                if ui_stuck >= MAX_UI_STUCK:
-                    stop_reason = "ui-stuck-limit"
                     break
-                if ui_stuck >= 4:
-                    cli.key_hold("esc", hold_ms=100, post_ms=500)
-                    action_taken = "press_esc_unstick"
+
                 else:
-                    cli.key_hold("f", hold_ms=100, post_ms=450)
-                    action_taken = "press_f_advance"
-                last_action = action_taken
-                cli.note(action_taken, state=state, reason=f"delta={delta:.2f} ui_stuck={ui_stuck}")
+                    # ui_or_dialogue (also photo_success/phone_menu fallback after close attempt fails)
+                    stuck_modal = state in ("photo_success", "phone_menu")
+                    if delta < UI_STUCK_DELTA_MIN or stuck_modal:
+                        ui_stuck += 1
+                        _snap("ui_stuck")
+                    else:
+                        ui_stuck = 0
+                    if ui_stuck >= MAX_UI_STUCK:
+                        stop_reason = "ui-stuck-limit"
+                        break
+                    if ui_stuck >= 4:
+                        cli.key_hold("esc", hold_ms=100, post_ms=500)
+                        action_taken = "press_esc_unstick"
+                    else:
+                        cli.key_hold("f", hold_ms=100, post_ms=450)
+                        action_taken = "press_f_advance"
+                    last_action = action_taken
+                    cli.note(action_taken, state=state, reason=f"delta={delta:.2f} ui_stuck={ui_stuck}")
+            except pcb.PCBridgeError as exc:
+                if not _is_foreground_error(exc):
+                    raise
+                recovered, waited_s = _wait_for_foreground(
+                    cli,
+                    max_wait_s=foreground_wait_s,
+                    poll_s=FOREGROUND_WAIT_POLL_S,
+                    deadline=deadline,
+                    state_file=state_file,
+                    step=step,
+                    game_pid=game_pid,
+                    allow_focus=not getattr(args, "no_focus", False),
+                    initial_error=str(exc),
+                )
+                if not recovered:
+                    stop_reason = f"foreground-timeout:{str(exc)[:160]}"
+                    try:
+                        cli.note("foreground_wait_timeout", state="waiting_foreground", reason=stop_reason)
+                    except Exception:
+                        pass
+                    break
+                try:
+                    cli.note(
+                        "foreground_recovered",
+                        state="waiting_foreground",
+                        reason=f"resumed after {waited_s:.1f}s",
+                    )
+                except Exception:
+                    pass
+                prev_im = None
+                continue
 
             _emit({
                 "kind": "step",
@@ -1639,6 +2029,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=STALL_SNAPSHOT_KEEP,
         help="Rolling keep count for stall snapshots (default 100; oldest pruned beyond this)",
+    )
+    ap.add_argument(
+        "--foreground-wait-s",
+        type=float,
+        default=FOREGROUND_WAIT_MAX_S,
+        help="Max seconds to wait (without inputs) when the game loses foreground (default 180)",
     )
     return ap
 

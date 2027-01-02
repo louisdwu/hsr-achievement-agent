@@ -371,5 +371,181 @@ class TestWatchdogHudEnsure(unittest.TestCase):
             self.assertIn("hud spawn failed", resume_entry["hud"]["error"])
 
 
+class TestWatchdogForegroundAndPuzzle(unittest.TestCase):
+    def _make_args(self, **overrides):
+        defaults = dict(
+            interval_s=10.0,
+            max_resumes=5,
+            window_min=30.0,
+            resume_max_steps=400,
+            resume_max_minutes=40.0,
+            foreground_retry_s=30.0,
+        )
+        defaults.update(overrides)
+        return types.SimpleNamespace(**defaults)
+
+    def _read_log(self, log_file):
+        return [json.loads(line) for line in pathlib.Path(log_file).read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_stop_reason_classifiers(self):
+        self.assertTrue(wd.is_foreground_stop_reason("exception:PCBridgeError:target is not foreground; focus it manually"))
+        self.assertTrue(wd.is_foreground_stop_reason("exception:PCBridgeError:Windows refused explicit target focus"))
+        self.assertTrue(wd.is_foreground_stop_reason("foreground-timeout:target is not foreground"))
+        self.assertFalse(wd.is_foreground_stop_reason("stall-limit"))
+        self.assertFalse(wd.is_foreground_stop_reason("needs-human-puzzle:janus_passage"))
+
+        self.assertTrue(wd.is_human_needed_stop_reason("needs-human-puzzle:janus_passage"))
+        self.assertTrue(wd.is_human_needed_stop_reason("needs-human-puzzle:rules_reset_puzzle"))
+        self.assertFalse(wd.is_human_needed_stop_reason("stall-limit"))
+        self.assertFalse(wd.is_human_needed_stop_reason("exception:PCBridgeError:target is not foreground"))
+
+    def test_foreground_stops_do_not_consume_fuse_budget_and_use_backoff(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            stop_file = root / "last_stop.json"
+            log_file = root / "pc_auto_story.log"
+            notify_file = root / "agent_notify.json"
+            client = mock.MagicMock()
+            client.note.return_value = {"ok": True}
+
+            # 6 foreground-loss episodes followed by 1 real stall-limit episode.
+            # Times: fg#1@1000 (resume), fg#2@1010 (backoff skip), fg#2@1040 (resume),
+            # fg#3@1080 (resume), fg#4@1120 (resume), fg#5@1160 (resume), stall@1200 (still resumes!).
+            schedule = [
+                (1000.0, {"timestamp": "fg1", "reason": "exception:PCBridgeError:target is not foreground; focus it manually", "steps_run": 1}),
+                (1010.0, {"timestamp": "fg2", "reason": "exception:PCBridgeError:Windows refused explicit target focus", "steps_run": 1}),
+                (1040.0, {"timestamp": "fg2", "reason": "exception:PCBridgeError:Windows refused explicit target focus", "steps_run": 1}),
+                (1080.0, {"timestamp": "fg3", "reason": "foreground-timeout:target is not foreground", "steps_run": 1}),
+                (1120.0, {"timestamp": "fg4", "reason": "exception:PCBridgeError:target is not foreground", "steps_run": 1}),
+                (1160.0, {"timestamp": "fg5", "reason": "exception:PCBridgeError:target is not foreground", "steps_run": 1}),
+                (1200.0, {"timestamp": "st1", "reason": "stall-limit", "steps_run": 22}),
+            ]
+            idx = {"i": 0}
+
+            def now_fn():
+                return schedule[min(idx["i"], len(schedule) - 1)][0]
+
+            def lister():
+                stop_file.write_text(json.dumps(schedule[min(idx["i"], len(schedule) - 1)][1]), encoding="utf-8")
+                return []
+
+            def sleep_fn(_s):
+                idx["i"] += 1
+                if idx["i"] >= len(schedule):
+                    raise KeyboardInterrupt
+
+            with mock.patch.object(ctl, "start_auto_story", return_value={"ok": True, "pid": 42}) as start_mock:
+                wd.run_watchdog(
+                    self._make_args(),
+                    process_lister=lister,
+                    sleep_fn=sleep_fn,
+                    now_fn=now_fn,
+                    client=client,
+                    stop_file=stop_file,
+                    log_file=log_file,
+                    manual_flag_file=root / "manual_stop.flag",
+                    pid_file=root / "story_watchdog.pid",
+                    notify_file=notify_file,
+                    ensure_hud_fn=lambda: {"ok": True},
+                )
+
+            entries = self._read_log(log_file)
+            resumes = [e for e in entries if e.get("event") == "auto_resume"]
+            backoff_skips = [e for e in entries if e.get("event") == "foreground_backoff_skip"]
+            limit_hits = [e for e in entries if e.get("event") == "resume_limit_reached"]
+            self.assertEqual(len(backoff_skips), 1)
+            self.assertEqual(limit_hits, [])
+            # 5 foreground resumes (counts_toward_fuse=False, resume_count=0) + 1 stall resume (resume_count=1)
+            self.assertEqual(len(resumes), 6)
+            self.assertEqual(start_mock.call_count, 6)
+            for fg_res in resumes[:5]:
+                self.assertFalse(fg_res["counts_toward_fuse"])
+                self.assertEqual(fg_res["resume_count"], 0)
+            self.assertEqual(resumes[5]["resume_count"], 1)
+
+    def test_needs_human_puzzle_stop_never_resumes_and_notifies_once(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            stop_file = root / "last_stop.json"
+            stop_file.write_text(
+                json.dumps({"timestamp": "pz1", "reason": "needs-human-puzzle:janus_passage", "ok": False, "steps_run": 12}),
+                encoding="utf-8",
+            )
+            log_file = root / "pc_auto_story.log"
+            notify_file = root / "agent_notify.json"
+            client = mock.MagicMock()
+            client.note.return_value = {"ok": True}
+            calls = {"n": 0}
+
+            def sleep_fn(_s):
+                calls["n"] += 1
+                if calls["n"] >= 3:
+                    raise KeyboardInterrupt
+
+            with mock.patch.object(ctl, "start_auto_story", return_value={"ok": True, "pid": 9}) as start_mock:
+                wd.run_watchdog(
+                    self._make_args(),
+                    process_lister=lambda: [],
+                    sleep_fn=sleep_fn,
+                    now_fn=lambda: 1000.0,
+                    client=client,
+                    stop_file=stop_file,
+                    log_file=log_file,
+                    manual_flag_file=root / "manual_stop.flag",
+                    pid_file=root / "story_watchdog.pid",
+                    notify_file=notify_file,
+                    ensure_hud_fn=lambda: {"ok": True},
+                )
+
+            start_mock.assert_not_called()
+            client.note.assert_called_once()
+            self.assertEqual(client.note.call_args.args[0], "auto_story paused: needs human")
+            events = [e.get("event") for e in self._read_log(log_file)]
+            self.assertEqual(events, ["auto_stop_detected", "needs_human_skip_resume"])
+            notify = json.loads(notify_file.read_text(encoding="utf-8"))
+            self.assertEqual(notify["reason"], "needs-human-puzzle:janus_passage")
+            self.assertEqual(notify["extra"]["event"], "needs_human_stop")
+
+    def test_normal_stall_limit_still_trips_fuse(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            stop_file = root / "last_stop.json"
+            log_file = root / "pc_auto_story.log"
+            client = mock.MagicMock()
+            client.note.return_value = {"ok": True}
+            idx = {"i": 0}
+
+            def lister():
+                stop_file.write_text(
+                    json.dumps({"timestamp": f"st{idx['i']}", "reason": "stall-limit", "steps_run": 22}),
+                    encoding="utf-8",
+                )
+                return []
+
+            def sleep_fn(_s):
+                idx["i"] += 1
+                if idx["i"] >= 6:
+                    raise KeyboardInterrupt
+
+            with mock.patch.object(ctl, "start_auto_story", return_value={"ok": True, "pid": 10}) as start_mock:
+                wd.run_watchdog(
+                    self._make_args(),
+                    process_lister=lister,
+                    sleep_fn=sleep_fn,
+                    now_fn=lambda: 1000.0 + idx["i"] * 20.0,
+                    client=client,
+                    stop_file=stop_file,
+                    log_file=log_file,
+                    manual_flag_file=root / "manual_stop.flag",
+                    pid_file=root / "story_watchdog.pid",
+                    notify_file=root / "agent_notify.json",
+                    ensure_hud_fn=lambda: {"ok": True},
+                )
+
+            self.assertEqual(start_mock.call_count, 5)
+            limit_hits = [e for e in self._read_log(log_file) if e.get("event") == "resume_limit_reached"]
+            self.assertEqual(len(limit_hits), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
