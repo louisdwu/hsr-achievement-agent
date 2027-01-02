@@ -398,6 +398,26 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
             _emit({"kind": "stop", "reason": stop_reason})
             return 2
 
+        if not args.dry_run and not getattr(args, "no_focus", False):
+            try:
+                focus_res = cli.focus()
+                time.sleep(0.25)
+                focus_reason = (
+                    json.dumps(focus_res, ensure_ascii=False, default=str)[:120]
+                    if isinstance(focus_res, dict)
+                    else str(focus_res)[:120]
+                )
+                try:
+                    cli.note("focus_game", reason=focus_reason)
+                except Exception:
+                    pass
+            except pcb.PCBridgeError as exc:
+                _emit({"kind": "focus_warning", "error": str(exc)})
+                try:
+                    cli.note("focus_game", error=str(exc))
+                except Exception:
+                    pass
+
         for step in range(int(args.max_steps)):
             if time.monotonic() >= deadline:
                 stop_reason = "max-minutes"
@@ -627,6 +647,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-minutes", type=float, default=30.0)
     ap.add_argument("--interval-s", type=float, default=0.1)
     ap.add_argument("--no-skip", action="store_true")
+    ap.add_argument("--no-focus", action="store_true", help="Do not focus the game window on startup")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument(
         "--stop-file",

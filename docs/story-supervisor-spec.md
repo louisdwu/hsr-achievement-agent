@@ -67,4 +67,4 @@
 
 ## 6. 已知注意点
 
-- `Lumine2-9070GRE` 的 `standalone/windows-rocm-dev5/pc_bridge.py` 存在 `import audit_log` 顺序问题（早于 `sys.path.insert(0, str(ROOT))`），在 `Stelle.exe` 以 `-I` 隔离模式启动时可能导致 `note` RPC 返回 `recorded: false` 且未写入 `activity.jsonl`。监工排障时若发现 `note` 未落盘，可改用 `audit_log.py`（如 `tail` / `note` 子命令）直接读写日志；本规范不改动 `Lumine2-9070GRE` 仓库。
+- `Lumine2-9070GRE` 已在提交 `1ce83c5` 修复 `standalone/windows-rocm-dev5/pc_bridge.py` 中 `import audit_log` 早于 `sys.path` 注入的顺序问题；重启新版 `Stelle.exe` 后，`note` RPC 即可正常写入 `activity.jsonl`。若连接的是尚未重启的旧进程且出现 `recorded: false`，排障期间仍可暂用 `audit_log.py` 直接读写日志。

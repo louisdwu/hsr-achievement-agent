@@ -400,7 +400,120 @@ class TestPCAutoStoryStopHandoff(unittest.TestCase):
             self.assertEqual(rc, 0)
             data = self._assert_handoff(explicit, expect_ok=True, reason_prefix="max-steps")
             self.assertEqual(data["last_action"], "dry-run")
+            fake.focus.assert_not_called()
             fake.neutral.assert_not_called()
+
+
+class TestPCAutoStoryAutoFocus(unittest.TestCase):
+    def _make_client(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        fake.status.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        fake.capture_pil_image.return_value = Image.new("RGB", (1920, 1080), color=(30, 50, 70))
+        fake.focus.return_value = {"ok": True, "focused": True}
+        return fake
+
+    @staticmethod
+    def _ui_info() -> dict:
+        return {
+            "state": "ui_or_dialogue",
+            "size": [1920, 1080],
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+        }
+
+    def test_focus_called_once_on_non_dry_run_default(self):
+        fake = self._make_client()
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            parsed = pas.build_parser().parse_args(["--max-steps", "1", "--interval-s", "0", "--stop-file", str(stop_file)])
+            self.assertFalse(parsed.no_focus)
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=self._ui_info()),
+                mock.patch.object(pas.time, "sleep") as sleep_mock,
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("missing")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(parsed, client=fake)
+            self.assertEqual(rc, 0)
+            fake.focus.assert_called_once()
+            sleep_mock.assert_any_call(0.25)
+            focus_notes = [c for c in fake.note.call_args_list if c.args and c.args[0] == "focus_game"]
+            self.assertEqual(len(focus_notes), 1)
+            self.assertIn("focused", focus_notes[0].kwargs.get("reason", ""))
+
+    def test_focus_skipped_when_no_focus_flag_set(self):
+        fake = self._make_client()
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            parsed = pas.build_parser().parse_args([
+                "--no-focus", "--max-steps", "1", "--interval-s", "0", "--stop-file", str(stop_file),
+            ])
+            self.assertTrue(parsed.no_focus)
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=self._ui_info()),
+                mock.patch.object(pas.time, "sleep") as sleep_mock,
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("missing")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(parsed, client=fake)
+            self.assertEqual(rc, 0)
+            fake.focus.assert_not_called()
+            sleep_mock.assert_not_called()
+            focus_notes = [c for c in fake.note.call_args_list if c.args and c.args[0] == "focus_game"]
+            self.assertEqual(focus_notes, [])
+
+    def test_focus_skipped_on_dry_run(self):
+        fake = self._make_client()
+        parsed = pas.build_parser().parse_args(["--dry-run", "--max-steps", "1", "--interval-s", "0"])
+        with (
+            mock.patch.object(pas, "classify_pc_state", return_value=self._ui_info()),
+            mock.patch.object(pas.time, "sleep") as sleep_mock,
+            mock.patch("sys.stdout"),
+        ):
+            rc = pas.run_loop(parsed, client=fake)
+        self.assertEqual(rc, 0)
+        fake.focus.assert_not_called()
+        sleep_mock.assert_not_called()
+
+    def test_focus_skipped_when_aspect_not_16_9(self):
+        fake = self._make_client()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1024, "height": 768}}
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            parsed = pas.build_parser().parse_args(["--max-steps", "1", "--interval-s", "0", "--stop-file", str(stop_file)])
+            with (
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("missing")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(parsed, client=fake)
+        self.assertEqual(rc, 2)
+        fake.focus.assert_not_called()
+
+    def test_focus_pc_bridge_error_emits_warning_and_continues(self):
+        fake = self._make_client()
+        fake.focus.side_effect = pas.pcb.PCBridgeError("focus unsupported")
+        emitted: list[dict] = []
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            parsed = pas.build_parser().parse_args(["--max-steps", "1", "--interval-s", "0", "--stop-file", str(stop_file)])
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=self._ui_info()),
+                mock.patch.object(pas, "_emit", side_effect=emitted.append),
+                mock.patch.object(pas.time, "sleep") as sleep_mock,
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("missing")),
+            ):
+                rc = pas.run_loop(parsed, client=fake)
+            self.assertEqual(rc, 0)
+            fake.focus.assert_called_once()
+            sleep_mock.assert_not_called()
+            self.assertIn({"kind": "focus_warning", "error": "focus unsupported"}, emitted)
+            focus_notes = [c for c in fake.note.call_args_list if c.args and c.args[0] == "focus_game"]
+            self.assertEqual(len(focus_notes), 1)
+            self.assertEqual(focus_notes[0].kwargs.get("error"), "focus unsupported")
+            # Loop continued and executed step 0
+            self.assertTrue(any(e.get("kind") == "step" and e.get("step") == 0 for e in emitted))
 
 
 if __name__ == "__main__":
