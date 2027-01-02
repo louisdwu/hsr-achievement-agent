@@ -153,10 +153,7 @@ def write_story_state_file(
 
 
 def write_manual_stop_flag(path: pathlib.Path | str = DEFAULT_MANUAL_FLAG_FILE, *, source: str = "story_ctl") -> None:
-    try:
-        _atomic_write_json(pathlib.Path(path), {"timestamp": _now_iso(), "source": source})
-    except Exception:
-        pass
+    _atomic_write_json(pathlib.Path(path), {"timestamp": _now_iso(), "source": source})
 
 
 def read_manual_stop_flag(path: pathlib.Path | str = DEFAULT_MANUAL_FLAG_FILE) -> dict[str, Any] | None:

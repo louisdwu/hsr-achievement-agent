@@ -200,7 +200,7 @@ class TestWatchdogRunLoop(unittest.TestCase):
             self.assertTrue(pid_meta["ok"])
             self.assertTrue(pid_meta["pid"])
 
-    def test_manual_stop_logs_and_clears_flag_without_resume(self):
+    def test_manual_stop_logs_once_and_keeps_flag_without_resume(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             log_file = root / "pc_auto_story.log"
@@ -222,7 +222,7 @@ class TestWatchdogRunLoop(unittest.TestCase):
 
             events = [e.get("event") for e in self._read_log(log_file)]
             self.assertEqual(events, ["manual_stop"])
-            self.assertFalse(manual_flag.exists(), "watchdog must clear the manual-stop marker")
+            self.assertTrue(manual_flag.exists(), "manual-stop marker stays until an explicit start clears it")
             client.note.assert_not_called()
 
     def test_episode_logged_once_until_new_stop(self):

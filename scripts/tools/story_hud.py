@@ -1469,6 +1469,7 @@ def build_and_run(
         "state_payload": None,
         "last_stop": None,
         "manual_stop": False,
+        "menu_ref": None,
         "watchdog_running": False,
         "auto_story_running": None,
         "resume_count": None,
@@ -1670,7 +1671,6 @@ def build_and_run(
     def menu_stop_manual() -> None:
         def action() -> None:
             ctl.write_manual_stop_flag(DEFAULT_MANUAL_FLAG_FILE, source="story_hud_menu")
-            # Keep the HUD process and StoryHUD scheduled task alive!
             ctl.stop_auto_story(
                 hud_process_lister=lambda: [],
                 schtasks_cleanup_fn=lambda: {"ok": True, "skipped": "hud_menu"},
@@ -1731,6 +1731,7 @@ def build_and_run(
         activeforeground=HUD_MENU_ACTIVE_FG,
         bd=1,
     )
+    st["menu_ref"] = menu
     menu.add_command(label="停止自动剧情（人工）", command=menu_stop_manual)
     menu.add_command(label="继续 / 启动自动剧情", command=menu_start_resume)
     menu.add_separator()
@@ -1741,7 +1742,7 @@ def build_and_run(
     menu.add_command(label="退出 HUD", command=menu_quit)
 
     def on_right_click(e) -> None:
-        if st["dragging"]:
+        if st["dragging"] or st["menu_ref"] is None:
             return
         hide_tooltip()
         st["menu_open"] = True

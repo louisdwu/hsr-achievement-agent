@@ -17,7 +17,8 @@ Every `--interval-s` seconds it checks whether `pc_auto_story.py` is running:
          (--max-steps 400 --max-minutes 40) and log
          `{"kind":"watchdog","event":"auto_resume","resume_count":N}`.
   - Manual stop (`cache/pc_bridge/manual_stop.flag` exists): do NOT resume,
-    delete the marker and log `{"kind":"watchdog","event":"manual_stop"}`.
+    keep the marker until an explicit start clears it, and log
+    `{"kind":"watchdog","event":"manual_stop"}` once per marker.
   - Fuse: at most `--max-resumes` auto-resumes within `--window-min` minutes;
     beyond that log + note "resume limit reached, needs human".
 
@@ -177,6 +178,7 @@ def run_watchdog(
     cli = client if client is not None else pcb.PCBridgeClient(caller=CALLER)
     resume_times: list[float] = []
     handled_episode: str | None = None
+    handled_manual_flag: str | None = None
     fg_notified_episode: str | None = None
     last_fg_resume_at = -1e9
 
@@ -188,7 +190,8 @@ def run_watchdog(
             except Exception:
                 auto_state = None
             running = bool(auto_state and auto_state.get("running"))
-            manual = ctl.read_manual_stop_flag(manual_flag_file) is not None
+            manual_payload = ctl.read_manual_stop_flag(manual_flag_file)
+            manual = manual_payload is not None
 
             action = decide_watchdog_action(
                 running=running,
@@ -199,17 +202,25 @@ def run_watchdog(
                 window_s=window_s,
             )
 
+            if action != "manual_stop":
+                handled_manual_flag = None
+
             if action == "manual_stop":
                 handled_episode = None
-                ctl.append_watchdog_log(
-                    log_file,
-                    {
-                        "kind": "watchdog",
-                        "event": "manual_stop",
-                        "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
-                    },
-                )
-                ctl.clear_manual_stop_flag(manual_flag_file)
+                # Never clear the marker here: a second watchdog or the next
+                # iteration must not treat the human stop as an auto-stop. Only
+                # an explicit start (story_ctl.start_auto_story) clears it.
+                flag_key = json.dumps(manual_payload, sort_keys=True, ensure_ascii=False)
+                if flag_key != handled_manual_flag:
+                    handled_manual_flag = flag_key
+                    ctl.append_watchdog_log(
+                        log_file,
+                        {
+                            "kind": "watchdog",
+                            "event": "manual_stop",
+                            "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+                        },
+                    )
             elif action in ("resume", "limit_reached"):
                 stop_payload = ctl.read_last_stop(stop_file)
                 if not isinstance(stop_payload, dict):
