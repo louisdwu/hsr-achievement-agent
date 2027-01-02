@@ -63,6 +63,7 @@ MAX_STALL_STREAK = 4
 MAX_RECOVERIES = 3
 MAX_UI_STUCK = 8
 MAX_SKIP_CLICKS = 20
+COMBAT_TOGGLE_COOLDOWN_S = 15.0
 
 # Pure-geometric 34x26 Sobel template for HSR dialogue `▶|` icon (1080p space).
 _SKIP_TEMPLATE_CACHE: np.ndarray | None = None
@@ -250,6 +251,8 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
     ui_stuck = 0
     skip_clicks = 0
     recoveries = 0
+    last_auto_click_at = -1e9
+    last_speed_click_at = -1e9
     stop_reason = "max-steps"
 
     try:
@@ -298,13 +301,16 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                 stall_streak = 0
                 cw, ch = im.size
                 comb = info["combat"]
-                if comb.get("auto_battle") is False:
+                now_mono = time.monotonic()
+                if comb.get("auto_battle") is False and (now_mono - last_auto_click_at) >= COMBAT_TOGGLE_COOLDOWN_S:
                     ax, ay = ui_coords.ref_to_client(*ui_coords.get_ui_point("combat_auto_battle", (2305, 70)), cw, ch)
                     cli.click_at(ax, ay, post_ms=300)
+                    last_auto_click_at = now_mono
                     action_taken = f"enable_auto_battle({ax},{ay})"
-                elif comb.get("speed_2x") is False:
+                elif comb.get("speed_2x") is False and (now_mono - last_speed_click_at) >= COMBAT_TOGGLE_COOLDOWN_S:
                     sx, sy = ui_coords.ref_to_client(*ui_coords.get_ui_point("combat_speed_2x", (2180, 70)), cw, ch)
                     cli.click_at(sx, sy, post_ms=300)
+                    last_speed_click_at = now_mono
                     action_taken = f"enable_speed_2x({sx},{sy})"
                 else:
                     time.sleep(2.0)
@@ -313,6 +319,8 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
 
             elif state == "world":
                 ui_stuck = 0
+                last_auto_click_at = -1e9
+                last_speed_click_at = -1e9
                 if info["has_f"]:
                     f_txt = obs_mod.ocr_f_prompt_text(im) or ""
                     blocked, kw = ui_coords.is_blocked_text(f_txt)

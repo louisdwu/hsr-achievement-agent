@@ -53,6 +53,27 @@ class TestPCAutoStoryScalingAndDetection(unittest.TestCase):
             rc2 = pas.run_loop(args, client=fake2)
         self.assertEqual(rc2, 2)
 
+    def test_combat_toggle_debounced(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"width": 1920, "height": 1080}}
+        fake.capture_pil_image.return_value = Image.new("RGB", (1920, 1080), color=(40, 40, 50))
+        combat_info = {
+            "state": "combat",
+            "size": [1920, 1080],
+            "combat": {"in_combat": True, "auto_battle": False, "speed_2x": True},
+        }
+        args = types.SimpleNamespace(max_steps=4, max_minutes=1.0, interval_s=0.0, no_skip=False, dry_run=False)
+        with (
+            mock.patch.object(pas, "classify_pc_state", return_value=combat_info),
+            mock.patch.object(pas.time, "sleep"),
+            mock.patch.object(pas.time, "monotonic", side_effect=[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]),
+            mock.patch("sys.stdout"),
+        ):
+            rc = pas.run_loop(args, client=fake)
+        self.assertEqual(rc, 0)
+        # Only clicked once despite 4 consecutive combat frames with auto_battle=False
+        self.assertEqual(fake.click_at.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
