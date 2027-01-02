@@ -40,6 +40,7 @@ TOOLS_DIR = pathlib.Path(__file__).resolve().parent
 SCRIPTS_DIR = TOOLS_DIR.parent
 ROOT_DIR = SCRIPTS_DIR.parent
 DEFAULT_STOP_FILE = ROOT_DIR / "cache" / "pc_bridge" / "last_stop.json"
+DEFAULT_STATE_FILE = ROOT_DIR / "cache" / "pc_bridge" / "story_state.json"
 AUDIT_LOG_HINT = (
     "Lumine2-9070GRE/standalone/windows-rocm-dev5/audit_log.py "
     "(results/logs/audit/activity.jsonl) / pc_bridge note RPC"
@@ -82,6 +83,10 @@ MAX_UI_STUCK = 8
 MAX_SKIP_CLICKS = 20
 COMBAT_TOGGLE_COOLDOWN_S = 15.0
 COMBAT_TOGGLE_CONFIRM_FRAMES = 2
+# Per combat encounter: initial click + at most one retry after a failed
+# screenshot confirmation. Prevents toggle-button spam (clicking an already-on
+# toggle would switch it OFF again).
+MAX_COMBAT_TOGGLE_ATTEMPTS = 2
 TURN_DEADBAND_DEG = 16.0
 TURN_GAIN = 0.38
 TURN_MAX_DEG = 60.0
@@ -385,6 +390,47 @@ def _resolve_stop_file(args) -> pathlib.Path | None:
     return DEFAULT_STOP_FILE
 
 
+def _resolve_state_file(args) -> pathlib.Path | None:
+    """HUD state JSON path; None disables writes (dry-run).
+
+    Defaults to next to the stop file so offline tests write into their tempdir.
+    """
+    explicit = getattr(args, "state_file", None)
+    if explicit:
+        return pathlib.Path(explicit)
+    if getattr(args, "dry_run", False):
+        return None
+    stop_file = _resolve_stop_file(args)
+    if stop_file is not None:
+        return stop_file.parent / "story_state.json"
+    return DEFAULT_STATE_FILE
+
+
+def write_story_state(
+    path: pathlib.Path | None,
+    *,
+    state: str | None,
+    step: int | None,
+    action: str | None,
+    pid: int | None,
+) -> None:
+    """Atomically write the HUD state JSON consumed by `story_hud.py` (best-effort)."""
+    if path is None:
+        return
+    try:
+        payload = {
+            "state": state,
+            "step": int(step) if step is not None else None,
+            "action": str(action) if action is not None else None,
+            "pid": int(pid) if pid is not None else None,
+            "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+        raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        _atomic_write_bytes(pathlib.Path(path), raw)
+    except Exception:
+        pass
+
+
 def write_stop_handoff(
     stop_file: pathlib.Path,
     *,
@@ -440,6 +486,8 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
     px_per_deg = nav_pc_bridge.load_px_per_deg()
     deadline = time.monotonic() + max(0.1, float(args.max_minutes)) * 60.0
     stop_file = _resolve_stop_file(args)
+    state_file = _resolve_state_file(args)
+    game_pid = os.getpid()
 
     prev_im: Image.Image | None = None
     stall_anchor_im: Image.Image | None = None
@@ -462,6 +510,8 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
     last_speed_click_at = -1e9
     auto_off_streak = 0
     speed_off_streak = 0
+    auto_click_attempts = 0
+    speed_click_attempts = 0
     stop_reason = "max-steps"
     started = False
 
@@ -481,6 +531,7 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
         except Exception:
             pass
         _emit({"kind": "start", "backend": "pc_bridge", "resolution": [w, h], "aspect_16_9": ok_ar, "ratio": round(ratio, 3), "dry_run": args.dry_run})
+        write_story_state(state_file, state="starting", step=0, action="start", pid=game_pid)
         if not ok_ar:
             stop_reason = f"unsupported aspect ratio {w}x{h} ({ratio:.3f}); expected 16:9"
             _emit({"kind": "stop", "reason": stop_reason})
@@ -528,6 +579,8 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
             if state != "combat":
                 auto_off_streak = 0
                 speed_off_streak = 0
+                auto_click_attempts = 0
+                speed_click_attempts = 0
             if state != "world":
                 stall_anchor_im = None
                 unmoved_blind_streak = 0
@@ -575,28 +628,59 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                 speed_off_streak = speed_off_streak + 1 if speed_flag is False else 0
                 auto_cd_rem = max(0.0, COMBAT_TOGGLE_COOLDOWN_S - (now_mono - last_auto_click_at))
                 speed_cd_rem = max(0.0, COMBAT_TOGGLE_COOLDOWN_S - (now_mono - last_speed_click_at))
+                # Each toggle may be clicked at most MAX_COMBAT_TOGGLE_ATTEMPTS per
+                # combat encounter: click -> confirm via screenshots (the per-frame
+                # `auto_battle`/`speed_2x` flags) -> at most one retry if still off.
+                # Once the attempt budget is exhausted, never click again (clicking an
+                # already-on toggle would turn it OFF).
+                auto_clickable = (
+                    auto_flag is False
+                    and auto_click_attempts < MAX_COMBAT_TOGGLE_ATTEMPTS
+                    and auto_off_streak >= COMBAT_TOGGLE_CONFIRM_FRAMES
+                )
+                speed_clickable = (
+                    speed_flag is False
+                    and speed_click_attempts < MAX_COMBAT_TOGGLE_ATTEMPTS
+                    and speed_off_streak >= COMBAT_TOGGLE_CONFIRM_FRAMES
+                )
                 note_reason: str | None = None
-                if auto_flag is False and auto_off_streak >= COMBAT_TOGGLE_CONFIRM_FRAMES and auto_cd_rem <= 0.0:
+                if auto_clickable and auto_cd_rem <= 0.0:
                     ax, ay = ui_coords.ref_to_client(*ui_coords.get_ui_point("combat_auto_battle", (2305, 70)), cw, ch)
                     cli.click_at(ax, ay, post_ms=300)
                     last_auto_click_at = now_mono
-                    action_taken = f"enable_auto_battle({ax},{ay})"
-                elif speed_flag is False and speed_off_streak >= COMBAT_TOGGLE_CONFIRM_FRAMES and speed_cd_rem <= 0.0:
+                    auto_click_attempts += 1
+                    action_taken = (
+                        f"enable_auto_battle({ax},{ay},attempt={auto_click_attempts}/{MAX_COMBAT_TOGGLE_ATTEMPTS})"
+                    )
+                elif speed_clickable and speed_cd_rem <= 0.0:
                     sx, sy = ui_coords.ref_to_client(*ui_coords.get_ui_point("combat_speed_2x", (2180, 70)), cw, ch)
                     cli.click_at(sx, sy, post_ms=300)
                     last_speed_click_at = now_mono
-                    action_taken = f"enable_speed_2x({sx},{sy})"
+                    speed_click_attempts += 1
+                    action_taken = (
+                        f"enable_speed_2x({sx},{sy},attempt={speed_click_attempts}/{MAX_COMBAT_TOGGLE_ATTEMPTS})"
+                    )
                 else:
                     time.sleep(2.0)
                     action_taken = "wait_combat"
                     if auto_flag is False:
                         if auto_off_streak < COMBAT_TOGGLE_CONFIRM_FRAMES:
                             note_reason = f"confirm_auto:{auto_off_streak}/{COMBAT_TOGGLE_CONFIRM_FRAMES}"
+                        elif auto_click_attempts >= MAX_COMBAT_TOGGLE_ATTEMPTS:
+                            note_reason = (
+                                f"exhausted_auto:{auto_click_attempts}/{MAX_COMBAT_TOGGLE_ATTEMPTS}"
+                                "(toggle stays off; needs human)"
+                            )
                         else:
                             note_reason = f"cooldown_auto:{auto_cd_rem:.1f}s"
                     elif speed_flag is False:
                         if speed_off_streak < COMBAT_TOGGLE_CONFIRM_FRAMES:
                             note_reason = f"confirm_speed:{speed_off_streak}/{COMBAT_TOGGLE_CONFIRM_FRAMES}"
+                        elif speed_click_attempts >= MAX_COMBAT_TOGGLE_ATTEMPTS:
+                            note_reason = (
+                                f"exhausted_speed:{speed_click_attempts}/{MAX_COMBAT_TOGGLE_ATTEMPTS}"
+                                "(toggle stays off; needs human)"
+                            )
                         else:
                             note_reason = f"cooldown_speed:{speed_cd_rem:.1f}s"
                 last_action = action_taken
@@ -795,6 +879,7 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                 "stall_streak": stall_streak,
                 "ui_stuck": ui_stuck,
             })
+            write_story_state(state_file, state=state, step=step, action=action_taken, pid=game_pid)
             if args.interval_s > 0:
                 time.sleep(float(args.interval_s))
     except KeyboardInterrupt:
@@ -809,6 +894,7 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                 cli.neutral()
             except Exception:
                 pass
+        write_story_state(state_file, state="stopped", step=max(0, steps_run - 1), action=stop_reason, pid=game_pid)
         if stop_file is not None:
             try:
                 write_stop_handoff(
@@ -850,6 +936,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--stop-file",
         default=None,
         help="Override structured stop handoff JSON path (default: cache/pc_bridge/last_stop.json; skipped on --dry-run unless explicitly set)",
+    )
+    ap.add_argument(
+        "--state-file",
+        default=None,
+        help="Override HUD story_state.json path (default: next to the stop file, i.e. cache/pc_bridge/story_state.json; not written on --dry-run)",
     )
     return ap
 

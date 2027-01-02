@@ -8,6 +8,7 @@ Reduces online LLM screenshot spam and token cost:
   - `sheet`: capture 1..4 frames (or offline `--images`) into one 960x540 2x2 JPEG + compact JSON
   - `start` / `stop` / `neutral`: safe lifecycle control (never kills StarRail.exe / Stelle.exe)
   - `watch`: silent polling until exit / bridge disconnect / input_enabled=false / audit stall / timeout
+  - `watchdog start|stop|status`: auto-resume watchdog lifecycle (`story_watchdog.py`)
 
 Usage:
   python scripts/tools/story_ctl.py status
@@ -18,6 +19,7 @@ Usage:
   python scripts/tools/story_ctl.py stop
   python scripts/tools/story_ctl.py neutral
   python scripts/tools/story_ctl.py watch --interval-s 15 --stall-warn-s 90 --max-minutes 30
+  python scripts/tools/story_ctl.py watchdog status
 """
 from __future__ import annotations
 
@@ -57,10 +59,17 @@ DEFAULT_STOP_FILE = DEFAULT_CACHE_DIR / "last_stop.json"
 DEFAULT_SHEET_FILE = DEFAULT_CACHE_DIR / "watchdog_sheet.jpg"
 DEFAULT_PID_FILE = DEFAULT_CACHE_DIR / "story_ctl.pid"
 DEFAULT_LOG_FILE = DEFAULT_CACHE_DIR / "pc_auto_story.log"
+DEFAULT_STATE_FILE = DEFAULT_CACHE_DIR / "story_state.json"
+DEFAULT_MANUAL_FLAG_FILE = DEFAULT_CACHE_DIR / "manual_stop.flag"
+DEFAULT_WATCHDOG_PID_FILE = DEFAULT_CACHE_DIR / "story_watchdog.pid"
+DEFAULT_WATCHDOG_LOG_FILE = DEFAULT_CACHE_DIR / "story_watchdog.log"
+DEFAULT_HUD_LOG_FILE = DEFAULT_CACHE_DIR / "story_hud.log"
 DEFAULT_AUDIT_DIR = pathlib.Path(
     r"D:\Documents\Lumine2-9070GRE\standalone\windows-rocm-dev5\results\logs\audit"
 )
 PC_AUTO_STORY_PATH = TOOLS_DIR / "pc_auto_story.py"
+STORY_HUD_PATH = TOOLS_DIR / "story_hud.py"
+STORY_WATCHDOG_PATH = TOOLS_DIR / "story_watchdog.py"
 
 PROTECTED_PROCESS_NAMES = ("starrail", "stelle")
 PYTHON_NAME_RE = re.compile(r"^(?:pythonw?(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?$", re.IGNORECASE)
@@ -103,6 +112,72 @@ def _atomic_write_json(path: pathlib.Path, payload: dict[str, Any]) -> None:
     _atomic_write_bytes(path, raw)
 
 
+def write_story_state_file(
+    path: pathlib.Path | str | None = DEFAULT_STATE_FILE,
+    *,
+    state: str | None,
+    step: int | None = None,
+    action: str | None = None,
+    pid: int | None = None,
+    source: str = "story_ctl",
+) -> None:
+    """Write the HUD state JSON consumed by `story_hud.py` (best-effort)."""
+    if path is None:
+        return
+    try:
+        payload = {
+            "state": state,
+            "step": int(step) if step is not None else None,
+            "action": str(action) if action is not None else None,
+            "pid": int(pid) if pid is not None else None,
+            "source": source,
+            "updated_at": _now_iso(),
+        }
+        _atomic_write_json(pathlib.Path(path), payload)
+    except Exception:
+        pass
+
+
+def write_manual_stop_flag(path: pathlib.Path | str = DEFAULT_MANUAL_FLAG_FILE, *, source: str = "story_ctl") -> None:
+    try:
+        _atomic_write_json(pathlib.Path(path), {"timestamp": _now_iso(), "source": source})
+    except Exception:
+        pass
+
+
+def read_manual_stop_flag(path: pathlib.Path | str = DEFAULT_MANUAL_FLAG_FILE) -> dict[str, Any] | None:
+    p = pathlib.Path(path)
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {"timestamp": None, "source": "unknown"}
+    except Exception:
+        return {"timestamp": None, "source": "unknown"}
+
+
+def clear_manual_stop_flag(path: pathlib.Path | str = DEFAULT_MANUAL_FLAG_FILE) -> bool:
+    p = pathlib.Path(path)
+    try:
+        if p.is_file():
+            p.unlink()
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def append_watchdog_log(path: pathlib.Path | str, payload: dict[str, Any]) -> None:
+    """Append one JSON line to the shared pc_auto_story log (best-effort)."""
+    try:
+        p = pathlib.Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 def _emit_json(payload: dict[str, Any], *, indent: int | None = None) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=indent), flush=True)
 
@@ -117,20 +192,25 @@ def _is_python_name(name: str) -> bool:
     return bool(PYTHON_NAME_RE.match(base))
 
 
-def _is_auto_story_cmdline(cmdline: str, name: str = "") -> bool:
+def _is_tool_cmdline(cmdline: str, name: str = "", script_name: str = "pc_auto_story.py") -> bool:
     if not cmdline:
         return False
     low = cmdline.lower()
     if "story_ctl.py" in low:
         return False
-    if "pc_auto_story.py" not in low:
+    token = re.escape(str(script_name or "").lower())
+    if not token:
         return False
     if name and _is_protected_name(name):
         return False
     if name and not _is_python_name(name):
         return False
-    # Ensure pc_auto_story.py appears as a script path/token, not an arbitrary substring in args like grep.
-    return bool(re.search(r'(?:^|[\s"\\/])pc_auto_story\.py(?:$|[\s"])', cmdline, re.IGNORECASE))
+    # Ensure the script appears as a script path/token, not an arbitrary substring in args like grep.
+    return bool(re.search(rf'(?:^|[\s"\\/]){token}(?:$|[\s"])', cmdline, re.IGNORECASE))
+
+
+def _is_auto_story_cmdline(cmdline: str, name: str = "") -> bool:
+    return _is_tool_cmdline(cmdline, name, "pc_auto_story.py")
 
 
 def _parse_entry_epoch(entry: dict[str, Any]) -> float | None:
@@ -201,15 +281,16 @@ def summarize_bridge_status(
     }
 
 
-def list_auto_story_processes() -> list[dict[str, Any]] | None:
-    """Return running `pc_auto_story.py` processes, or None if OS inspection is unavailable."""
+def list_tool_processes(script_name: str = "pc_auto_story.py") -> list[dict[str, Any]] | None:
+    """Return running `<script_name>` processes, or None if OS inspection is unavailable."""
     own_pid = os.getpid()
+    ps_token = re.escape(script_name).replace("\\.", "\\.")
     try:
         if os.name == "nt":
             ps_script = (
                 "$ErrorActionPreference='Stop';"
                 "Get-CimInstance Win32_Process | "
-                "Where-Object { $_.CommandLine -and $_.CommandLine -match 'pc_auto_story\\.py' "
+                f"Where-Object {{ $_.CommandLine -and $_.CommandLine -match '{ps_token}' "
                 "-and $_.Name -match '^(pythonw?(\\d+(\\.\\d+)*)?|py)\\.exe$' } | "
                 "Select-Object ProcessId,Name,CommandLine,"
                 "@{Name='StartedAt';Expression={if($_.CreationDate){$_.CreationDate.ToUniversalTime().ToString('o')}else{$null}}} | "
@@ -239,7 +320,7 @@ def list_auto_story_processes() -> list[dict[str, Any]] | None:
                 cmdline = str(row.get("CommandLine") or "")
                 if not isinstance(pid, int) or pid == own_pid:
                     continue
-                if not _is_auto_story_cmdline(cmdline, name):
+                if not _is_tool_cmdline(cmdline, name, script_name):
                     continue
                 out.append(
                     {
@@ -274,7 +355,7 @@ def list_auto_story_processes() -> list[dict[str, Any]] | None:
                 continue
             name = os.path.basename(parts[0])
             cmdline = " ".join(parts)
-            if not _is_auto_story_cmdline(cmdline, name):
+            if not _is_tool_cmdline(cmdline, name, script_name):
                 continue
             started_at = _linux_proc_started_at(entry / "stat", boot_time, clk_tck)
             out.append(
@@ -288,6 +369,19 @@ def list_auto_story_processes() -> list[dict[str, Any]] | None:
         return out
     except Exception:
         return None
+
+
+def list_auto_story_processes() -> list[dict[str, Any]] | None:
+    """Return running `pc_auto_story.py` processes, or None if OS inspection is unavailable."""
+    return list_tool_processes("pc_auto_story.py")
+
+
+def list_hud_processes() -> list[dict[str, Any]] | None:
+    return list_tool_processes("story_hud.py")
+
+
+def list_watchdog_processes() -> list[dict[str, Any]] | None:
+    return list_tool_processes("story_watchdog.py")
 
 
 def _linux_boot_time() -> float | None:
@@ -436,6 +530,36 @@ def summarize_audit(
     }
 
 
+def summarize_watchdog(
+    pid_file: pathlib.Path | str = DEFAULT_WATCHDOG_PID_FILE,
+    process_lister: Callable[[], list[dict[str, Any]] | None] = list_watchdog_processes,
+    manual_flag_file: pathlib.Path | str = DEFAULT_MANUAL_FLAG_FILE,
+) -> dict[str, Any]:
+    """Summarize story_watchdog.py process state from pid file + process list."""
+    pid_meta = _read_pid_file(pathlib.Path(pid_file))
+    procs = process_lister() if process_lister is not None else None
+    running = bool(procs)
+    pid: int | None = None
+    started_at = pid_meta.get("started_at") if isinstance(pid_meta, dict) else None
+    cmdline: str | None = None
+    if procs:
+        primary = procs[0]
+        pid = primary.get("pid")
+        cmdline = primary.get("cmdline")
+    elif isinstance(pid_meta, dict) and isinstance(pid_meta.get("pid"), int):
+        if _pid_alive(int(pid_meta["pid"])):
+            running = True
+            pid = int(pid_meta["pid"])
+    return {
+        "running": running,
+        "pid": pid,
+        "started_at": started_at,
+        "cmdline": cmdline,
+        "pid_file": str(pid_file),
+        "manual_stop": read_manual_stop_flag(manual_flag_file) is not None,
+    }
+
+
 def collect_status(
     *,
     client: pcb.PCBridgeClient | None = None,
@@ -450,6 +574,7 @@ def collect_status(
         "timestamp": _now_iso(),
         "bridge": summarize_bridge_status(client=client, host=host, port=port),
         "auto_story": summarize_auto_story(process_lister=process_lister),
+        "watchdog": summarize_watchdog(),
         "last_stop": read_last_stop(stop_file),
         "audit": summarize_audit(audit_dir, now_s=now_s),
     }
@@ -635,7 +760,8 @@ def build_offline_sheet(
     )
 
 
-def _read_pid_file(pid_file: pathlib.Path) -> dict[str, Any] | None:
+def _read_pid_file(pid_file: pathlib.Path | str) -> dict[str, Any] | None:
+    pid_file = pathlib.Path(pid_file)
     if not pid_file.is_file():
         return None
     try:
@@ -758,6 +884,53 @@ def _spawn_detached_via_wmi(cmd: list[str], *, log_path: pathlib.Path, cwd: path
     return None
 
 
+def _spawn_detached(
+    cmd: list[str],
+    *,
+    log_path: pathlib.Path,
+    cwd: pathlib.Path,
+    popen_fn: Callable[..., Any] = subprocess.Popen,
+    env: dict[str, str] | None = None,
+) -> tuple[int | None, str]:
+    """Spawn a detached process escaping the SSH Job Object.
+
+    Tries `popen` with CREATE_BREAKAWAY_FROM_JOB, falls back to WMI
+    Win32_Process.Create, then to a plain detached popen. Returns (pid, method).
+    """
+    log_path = pathlib.Path(log_path)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "stdin": subprocess.DEVNULL,
+    }
+    if env is not None:
+        kwargs["env"] = env
+    if os.name == "nt":
+        breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        base_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
+            subprocess, "DETACHED_PROCESS", 0
+        )
+        kwargs["creationflags"] = base_flags | breakaway_flag
+        try:
+            with log_path.open("ab") as log_fp:
+                proc = popen_fn(cmd, stdout=log_fp, stderr=log_fp, **kwargs)
+            return int(proc.pid), "popen_breakaway"
+        except OSError:
+            # Current Job Object disallows CREATE_BREAKAWAY_FROM_JOB (e.g. non-interactive SSH).
+            # Fall back to WMI Win32_Process Create so the pure-TCP runner survives shell exit.
+            pid = _spawn_detached_via_wmi(cmd, log_path=log_path, cwd=cwd)
+            if pid is not None:
+                return pid, "wmi_create"
+            kwargs["creationflags"] = base_flags
+            with log_path.open("ab") as log_fp:
+                proc = popen_fn(cmd, stdout=log_fp, stderr=log_fp, **kwargs)
+            return int(proc.pid), "popen_detached_fallback"
+    kwargs["start_new_session"] = True
+    with log_path.open("ab") as log_fp:
+        proc = popen_fn(cmd, stdout=log_fp, stderr=log_fp, **kwargs)
+    return int(proc.pid), "popen"
+
+
 def start_auto_story(
     *,
     client: pcb.PCBridgeClient | None = None,
@@ -772,7 +945,16 @@ def start_auto_story(
     pid_file: pathlib.Path | str = DEFAULT_PID_FILE,
     log_file: pathlib.Path | str = DEFAULT_LOG_FILE,
     process_lister: Callable[[], list[dict[str, Any]] | None] = list_auto_story_processes,
+    hud_process_lister: Callable[[], list[dict[str, Any]] | None] = list_hud_processes,
+    watchdog_process_lister: Callable[[], list[dict[str, Any]] | None] = list_watchdog_processes,
     popen_fn: Callable[..., Any] = subprocess.Popen,
+    start_hud: bool = True,
+    start_watchdog: bool = True,
+    manual_flag_file: pathlib.Path | str = DEFAULT_MANUAL_FLAG_FILE,
+    state_file: pathlib.Path | str = DEFAULT_STATE_FILE,
+    watchdog_pid_file: pathlib.Path | str = DEFAULT_WATCHDOG_PID_FILE,
+    watchdog_log_file: pathlib.Path | str = DEFAULT_WATCHDOG_LOG_FILE,
+    hud_log_file: pathlib.Path | str = DEFAULT_HUD_LOG_FILE,
 ) -> dict[str, Any]:
     bridge = summarize_bridge_status(client=client, host=host, port=port)
     if not bridge.get("ok"):
@@ -808,49 +990,14 @@ def start_auto_story(
 
     cmd = [sys.executable, str(PC_AUTO_STORY_PATH), *forward_args]
     log_path = pathlib.Path(log_file)
-    log_path.parent.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env.setdefault("HSR_BACKEND", "pc_bridge")
     env.setdefault("PYTHONUTF8", "1")
 
-    kwargs: dict[str, Any] = {
-        "cwd": str(ROOT_DIR),
-        "env": env,
-        "stdin": subprocess.DEVNULL,
-    }
-    spawn_method = "popen"
-    proc_pid: int | None = None
-    if os.name == "nt":
-        breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
-        base_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
-            subprocess, "DETACHED_PROCESS", 0
-        )
-        kwargs["creationflags"] = base_flags | breakaway_flag
-        try:
-            with log_path.open("ab") as log_fp:
-                proc = popen_fn(cmd, stdout=log_fp, stderr=log_fp, **kwargs)
-            proc_pid = int(proc.pid)
-            spawn_method = "popen_breakaway"
-        except OSError:
-            # Current Job Object disallows CREATE_BREAKAWAY_FROM_JOB (e.g. non-interactive SSH).
-            # Fall back to WMI Win32_Process Create so the pure-TCP runner survives shell exit.
-            proc_pid = _spawn_detached_via_wmi(cmd, log_path=log_path, cwd=ROOT_DIR)
-            if proc_pid is not None:
-                spawn_method = "wmi_create"
-            else:
-                kwargs["creationflags"] = base_flags
-                with log_path.open("ab") as log_fp:
-                    proc = popen_fn(cmd, stdout=log_fp, stderr=log_fp, **kwargs)
-                proc_pid = int(proc.pid)
-                spawn_method = "popen_detached_fallback"
-    else:
-        kwargs["start_new_session"] = True
-        with log_path.open("ab") as log_fp:
-            proc = popen_fn(cmd, stdout=log_fp, stderr=log_fp, **kwargs)
-        proc_pid = int(proc.pid)
+    proc_pid, spawn_method = _spawn_detached(cmd, log_path=log_path, cwd=ROOT_DIR, popen_fn=popen_fn, env=env)
 
     started_at = _now_iso()
-    meta = {
+    meta: dict[str, Any] = {
         "ok": True,
         "pid": proc_pid,
         "spawn_method": spawn_method,
@@ -860,8 +1007,76 @@ def start_auto_story(
         "log_path": str(log_path),
         "bridge": bridge,
     }
+
+    # Clear any stale manual-stop marker: this start is an explicit human action.
+    cleared_flag = clear_manual_stop_flag(manual_flag_file)
+    write_story_state_file(
+        state_file,
+        state="running",
+        step=0,
+        action="start",
+        pid=proc_pid,
+        source="story_ctl.start",
+    )
+
+    if start_hud:
+        hud_state = hud_process_lister() if hud_process_lister is not None else None
+        if hud_state:  # already running -> keep it
+            meta["hud_pid"] = hud_state[0].get("pid")
+            meta["hud"] = {"ok": True, "already_running": True, "pid": hud_state[0].get("pid")}
+        else:
+            hud_cmd = [sys.executable, str(STORY_HUD_PATH)]
+            try:
+                hud_pid, hud_method = _spawn_detached(
+                    hud_cmd, log_path=hud_log_file, cwd=ROOT_DIR, popen_fn=popen_fn
+                )
+                meta["hud_pid"] = hud_pid
+                meta["hud"] = {"ok": hud_pid is not None, "spawn_method": hud_method, "pid": hud_pid}
+            except Exception as exc:
+                meta["hud"] = {"ok": False, "error": str(exc)}
+    else:
+        meta["hud"] = {"ok": None, "skipped": True}
+
+    if start_watchdog:
+        wd_state = watchdog_process_lister() if watchdog_process_lister is not None else None
+        if wd_state:  # already running -> keep it
+            meta["watchdog_pid"] = wd_state[0].get("pid")
+            meta["watchdog"] = {"ok": True, "already_running": True, "pid": wd_state[0].get("pid")}
+        else:
+            try:
+                wd_res = start_watchdog_process(
+                    popen_fn=popen_fn, pid_file=watchdog_pid_file, log_file=watchdog_log_file
+                )
+                meta["watchdog"] = wd_res
+                meta["watchdog_pid"] = wd_res.get("pid")
+            except Exception as exc:
+                meta["watchdog"] = {"ok": False, "error": str(exc)}
+    else:
+        meta["watchdog"] = {"ok": None, "skipped": True}
+    meta["manual_stop_flag_cleared"] = cleared_flag
+
     _atomic_write_json(pathlib.Path(pid_file), meta)
     return meta
+
+
+def _collect_tool_pids(
+    process_lister: Callable[[], list[dict[str, Any]] | None],
+    script_name: str,
+) -> dict[int, str]:
+    """Collect verified (pid -> name) candidates for one tool script."""
+    candidates: dict[int, str] = {}
+    if process_lister is None:
+        return candidates
+    procs = process_lister()
+    if procs is None:
+        return candidates
+    for p in procs:
+        pid = p.get("pid")
+        name = str(p.get("name") or "")
+        cmd = str(p.get("cmdline") or "")
+        if isinstance(pid, int) and not _is_protected_name(name) and _is_tool_cmdline(cmd, name, script_name):
+            candidates[pid] = name
+    return candidates
 
 
 def stop_auto_story(
@@ -872,23 +1087,26 @@ def stop_auto_story(
     pid_file: pathlib.Path | str = DEFAULT_PID_FILE,
     timeout_s: float = 5.0,
     process_lister: Callable[[], list[dict[str, Any]] | None] = list_auto_story_processes,
+    hud_process_lister: Callable[[], list[dict[str, Any]] | None] = list_hud_processes,
+    watchdog_process_lister: Callable[[], list[dict[str, Any]] | None] = list_watchdog_processes,
     stopper_fn: Callable[[int, float], bool] = _stop_pid_gracefully,
+    manual_flag_file: pathlib.Path | str | None = DEFAULT_MANUAL_FLAG_FILE,
+    state_file: pathlib.Path | str | None = DEFAULT_STATE_FILE,
 ) -> dict[str, Any]:
-    """Stop tracked/visible `pc_auto_story.py` processes and send `neutral`.
+    """Stop `pc_auto_story.py` (+ HUD / watchdog) and send `neutral`.
 
-    NEVER kills StarRail.exe or Stelle.exe.
+    Writes the manual-stop marker first so the watchdog (if it races us) will
+    not auto-resume. NEVER kills StarRail.exe or Stelle.exe.
     """
     pid_path = pathlib.Path(pid_file)
-    procs = process_lister()
-    candidates: dict[int, str] = {}
 
-    if procs is not None:
-        for p in procs:
-            pid = p.get("pid")
-            name = str(p.get("name") or "")
-            cmd = str(p.get("cmdline") or "")
-            if isinstance(pid, int) and not _is_protected_name(name) and _is_auto_story_cmdline(cmd, name):
-                candidates[pid] = name
+    # Mark manual stop BEFORE killing anything: watchdog must not resume.
+    if manual_flag_file is not None:
+        write_manual_stop_flag(manual_flag_file)
+    if state_file is not None:
+        write_story_state_file(state_file, state="stopped", action="manual_stop", source="story_ctl.stop")
+
+    candidates: dict[int, str] = _collect_tool_pids(process_lister, "pc_auto_story.py")
 
     pid_meta = _read_pid_file(pid_path)
     if pid_meta and isinstance(pid_meta.get("pid"), int):
@@ -898,7 +1116,7 @@ def stop_auto_story(
         # Only kill tracked PID if verified in live process list (when inspection works)
         # and never if command looks protected.
         if not _is_protected_name(cmd_str) and "pc_auto_story.py" in cmd_str.lower():
-            if procs is None and _pid_alive(tracked_pid):
+            if process_lister() is None and _pid_alive(tracked_pid):
                 candidates[tracked_pid] = "tracked"
 
     stopped: list[int] = []
@@ -908,6 +1126,12 @@ def stop_auto_story(
             stopped.append(pid)
         else:
             failed.append(pid)
+
+    # Watchdog first (so it cannot observe/resume the stop), then HUD.
+    watchdog_result = _stop_tool_candidates(_collect_tool_pids(watchdog_process_lister, "story_watchdog.py"), stopper_fn, timeout_s)
+    hud_result = _stop_tool_candidates(_collect_tool_pids(hud_process_lister, "story_hud.py"), stopper_fn, timeout_s)
+    stopped += watchdog_result["stopped"] + hud_result["stopped"]
+    failed += watchdog_result["failed"] + hud_result["failed"]
 
     try:
         if pid_path.is_file():
@@ -920,9 +1144,27 @@ def stop_auto_story(
         "ok": len(failed) == 0,
         "stopped_pids": stopped,
         "failed_pids": failed,
+        "stopped_watchdog_pids": watchdog_result["stopped"],
+        "stopped_hud_pids": hud_result["stopped"],
+        "manual_stop_flag": str(manual_flag_file) if manual_flag_file is not None else None,
         "neutral": neutral_res,
         "timestamp": _now_iso(),
     }
+
+
+def _stop_tool_candidates(
+    candidates: dict[int, str],
+    stopper_fn: Callable[[int, float], bool],
+    timeout_s: float,
+) -> dict[str, list[int]]:
+    stopped: list[int] = []
+    failed: list[int] = []
+    for pid in sorted(candidates):
+        if stopper_fn(pid, timeout_s):
+            stopped.append(pid)
+        else:
+            failed.append(pid)
+    return {"stopped": stopped, "failed": failed}
 
 
 def evaluate_watch_trigger(
@@ -1015,6 +1257,89 @@ def watch_loop(
             sleep_fn(sleep_for)
 
 
+def start_watchdog_process(
+    *,
+    interval_s: float = 10.0,
+    max_resumes: int = 5,
+    window_min: float = 30.0,
+    resume_max_steps: int = 400,
+    resume_max_minutes: float = 40.0,
+    pid_file: pathlib.Path | str = DEFAULT_WATCHDOG_PID_FILE,
+    log_file: pathlib.Path | str = DEFAULT_WATCHDOG_LOG_FILE,
+    process_lister: Callable[[], list[dict[str, Any]] | None] = list_watchdog_processes,
+    popen_fn: Callable[..., Any] = subprocess.Popen,
+) -> dict[str, Any]:
+    procs = process_lister() if process_lister is not None else None
+    if procs:
+        return {
+            "ok": True,
+            "already_running": True,
+            "pid": procs[0].get("pid"),
+            "pid_file": str(pid_file),
+        }
+    pid_meta = _read_pid_file(pid_file)
+    if isinstance(pid_meta, dict) and isinstance(pid_meta.get("pid"), int) and _pid_alive(int(pid_meta["pid"])):
+        return {"ok": True, "already_running": True, "pid": int(pid_meta["pid"]), "pid_file": str(pid_file)}
+
+    cmd = [
+        sys.executable,
+        str(STORY_WATCHDOG_PATH),
+        "--interval-s", str(float(interval_s)),
+        "--max-resumes", str(int(max_resumes)),
+        "--window-min", str(float(window_min)),
+        "--resume-max-steps", str(int(resume_max_steps)),
+        "--resume-max-minutes", str(float(resume_max_minutes)),
+    ]
+    log_path = pathlib.Path(log_file)
+    env = os.environ.copy()
+    env.setdefault("PYTHONUTF8", "1")
+    try:
+        wd_pid, spawn_method = _spawn_detached(cmd, log_path=log_path, cwd=ROOT_DIR, popen_fn=popen_fn, env=env)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "command": cmd, "log_path": str(log_path)}
+    _atomic_write_json(
+        pathlib.Path(pid_file),
+        {
+            "ok": True,
+            "pid": wd_pid,
+            "spawn_method": spawn_method,
+            "started_at": _now_iso(),
+            "command": cmd,
+            "log_path": str(log_path),
+        },
+    )
+    return {"ok": True, "pid": wd_pid, "spawn_method": spawn_method, "pid_file": str(pid_file), "log_path": str(log_path)}
+
+
+def stop_watchdog_process(
+    *,
+    pid_file: pathlib.Path | str = DEFAULT_WATCHDOG_PID_FILE,
+    timeout_s: float = 5.0,
+    process_lister: Callable[[], list[dict[str, Any]] | None] = list_watchdog_processes,
+    stopper_fn: Callable[[int, float], bool] = _stop_pid_gracefully,
+) -> dict[str, Any]:
+    candidates = _collect_tool_pids(process_lister, "story_watchdog.py")
+    pid_meta = _read_pid_file(pid_file)
+    if not candidates and isinstance(pid_meta, dict) and isinstance(pid_meta.get("pid"), int):
+        tracked = int(pid_meta["pid"])
+        if _pid_alive(tracked) and not _is_protected_name(str(pid_meta.get("command") or "")):
+            candidates[tracked] = "tracked"
+    result = _stop_tool_candidates(candidates, stopper_fn, timeout_s)
+    try:
+        p = pathlib.Path(pid_file)
+        if p.is_file():
+            p.unlink()
+    except OSError:
+        pass
+    return {
+        "ok": not result["failed"],
+        "stopped_pids": result["stopped"],
+        "failed_pids": result["failed"],
+        "pid_file": str(pid_file),
+        "timestamp": _now_iso(),
+    }
+
+
 def _add_conn_args(parser: argparse.ArgumentParser, *, suppress_default: bool = False) -> None:
     dflt = argparse.SUPPRESS if suppress_default else None
     parser.add_argument("--host", default=dflt, help="pc_bridge host (default: config/127.0.0.1)")
@@ -1050,6 +1375,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--interval-s", type=float, default=None)
     p_start.add_argument("--no-skip", action="store_true")
     p_start.add_argument("--no-focus", action="store_true")
+    p_start.add_argument("--no-hud", action="store_true", help="Do not launch the HUD overlay process")
+    p_start.add_argument("--no-watchdog", action="store_true", help="Do not launch the auto-resume watchdog process")
     p_start.add_argument("--stop-file", default=None)
     p_start.add_argument("--pid-file", default=str(DEFAULT_PID_FILE))
     p_start.add_argument("--log-file", default=str(DEFAULT_LOG_FILE))
@@ -1061,6 +1388,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_neutral = sub.add_parser("neutral", help="Send neutral via pc_bridge to release keys")
     _add_conn_args(p_neutral, suppress_default=True)
+
+    p_wd = sub.add_parser("watchdog", help="Control the auto-resume watchdog (start/stop/status)")
+    p_wd.add_argument("action", choices=["start", "stop", "status"])
+    _add_conn_args(p_wd, suppress_default=True)
+    p_wd.add_argument("--interval-s", type=float, default=10.0)
+    p_wd.add_argument("--max-resumes", type=int, default=5)
+    p_wd.add_argument("--window-min", type=float, default=30.0)
+    p_wd.add_argument("--resume-max-steps", type=int, default=400)
+    p_wd.add_argument("--resume-max-minutes", type=float, default=40.0)
+    p_wd.add_argument("--pid-file", default=str(DEFAULT_WATCHDOG_PID_FILE))
+    p_wd.add_argument("--log-file", default=str(DEFAULT_WATCHDOG_LOG_FILE))
 
     p_watch = sub.add_parser("watch", help="Silent poll until exit, disconnect, input off, stall, or timeout")
     _add_conn_args(p_watch, suppress_default=True)
@@ -1126,6 +1464,8 @@ def main(argv: list[str] | None = None) -> int:
             stop_file=args.stop_file,
             pid_file=args.pid_file,
             log_file=args.log_file,
+            start_hud=not args.no_hud,
+            start_watchdog=not args.no_watchdog,
         )
         _emit_json(res)
         return 0 if res.get("ok") else 1
@@ -1144,6 +1484,24 @@ def main(argv: list[str] | None = None) -> int:
         res = send_neutral(host=host, port=port)
         _emit_json(res)
         return 0 if res.get("ok") else 1
+
+    if args.cmd == "watchdog":
+        if args.action == "start":
+            res = start_watchdog_process(
+                interval_s=args.interval_s,
+                max_resumes=args.max_resumes,
+                window_min=args.window_min,
+                resume_max_steps=args.resume_max_steps,
+                resume_max_minutes=args.resume_max_minutes,
+                pid_file=args.pid_file,
+                log_file=args.log_file,
+            )
+        elif args.action == "stop":
+            res = stop_watchdog_process(pid_file=args.pid_file, timeout_s=5.0)
+        else:
+            res = summarize_watchdog(pid_file=args.pid_file)
+        _emit_json(res)
+        return 0 if res.get("ok", True) else 1
 
     if args.cmd == "watch":
         rc, payload = watch_loop(

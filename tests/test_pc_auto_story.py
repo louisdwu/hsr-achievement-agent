@@ -248,6 +248,95 @@ class TestPCAutoStoryScalingAndDetection(unittest.TestCase):
         ])
 
 
+    def test_combat_retry_exhausted_stops_clicking(self):
+        # Click at t=20, retry at t=40 (cooldown expired), then never click again
+        # even though every later frame still reports the toggle off.
+        states = [self._combat_state(auto_battle=False, speed_2x=True) for _ in range(5)]
+        # init + (deadline, combat) per step; combat timestamps: 0,20,40,60,80
+        mono = [0.0, 0.0, 0.0, 20.0, 20.0, 40.0, 40.0, 60.0, 60.0, 80.0, 80.0]
+        fake = self._run_combat_sequence(states, mono)
+        self.assertEqual(fake.click_at.call_count, 2)
+        click_notes = [c.args[0] for c in fake.note.call_args_list if c.args and "enable_auto_battle" in c.args[0]]
+        self.assertEqual(len(click_notes), 2)
+        self.assertIn("attempt=1/2", click_notes[0])
+        self.assertIn("attempt=2/2", click_notes[-1])
+        wait_reasons = [c.kwargs.get("reason") for c in fake.note.call_args_list if c.args and c.args[0] == "wait_combat"]
+        self.assertEqual(
+            wait_reasons,
+            ["confirm_auto:1/2"]
+            + ["exhausted_auto:2/2(toggle stays off; needs human)"] * (len(wait_reasons) - 1),
+        )
+        self.assertGreaterEqual(len(wait_reasons), 3)
+
+    def test_combat_attempts_reset_when_reentering_combat(self):
+        # Clicks happen once per combat encounter: leaving combat resets the budget.
+        states = [
+            self._combat_state(auto_battle=False, speed_2x=True),  # streak 1 -> wait
+            self._combat_state(auto_battle=False, speed_2x=True),  # streak 2 -> click (attempt 1)
+            self._ui_state(),                                       # leaves combat -> budget reset
+            self._combat_state(auto_battle=False, speed_2x=True),  # streak 1 -> wait
+            self._combat_state(auto_battle=False, speed_2x=True),  # streak 2 -> click (attempt 1 again)
+        ]
+        mono = [0.0, 0.0, 0.0, 20.0, 20.0, 40.0, 40.0, 60.0, 60.0, 80.0, 80.0]
+        fake = self._run_combat_sequence(states, mono)
+        self.assertEqual(fake.click_at.call_count, 2)
+
+    def test_run_writes_hud_state_file(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        fake.capture_pil_image.return_value = Image.new("RGB", (1920, 1080), color=(40, 40, 50))
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            state_file = pathlib.Path(td) / "story_state.json"
+            args = types.SimpleNamespace(
+                max_steps=1,
+                max_minutes=1.0,
+                interval_s=0.0,
+                no_skip=False,
+                dry_run=False,
+                stop_file=str(stop_file),
+            )
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=self._combat_state(auto_battle=True, speed_2x=True)),
+                mock.patch.object(pas.time, "sleep"),
+                mock.patch.object(pas.time, "monotonic", side_effect=[0.0, 0.0, 1.0]),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(args, client=fake)
+            self.assertEqual(rc, 0)
+            self.assertTrue(state_file.is_file())
+            data = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertEqual(
+                set(data.keys()),
+                {"state", "step", "action", "pid", "updated_at"},
+            )
+            # The final write marks the stop for the HUD.
+            self.assertEqual(data["state"], "stopped")
+            self.assertEqual(data["step"], 0)
+            self.assertEqual(data["action"], "max-steps")
+            self.assertTrue(data["pid"])
+            self.assertTrue(data["updated_at"])
+
+        # Dry-run must not write any state file.
+        fake2 = mock.MagicMock()
+        fake2.status.return_value = {"target": {"pid": 1}, "details": {"width": 1920, "height": 1080}}
+        fake2.capture_pil_image.return_value = Image.new("RGB", (1920, 1080), color=(40, 40, 50))
+        with tempfile.TemporaryDirectory() as td:
+            state_file = pathlib.Path(td) / "story_state.json"
+            args = types.SimpleNamespace(
+                max_steps=1, max_minutes=1.0, interval_s=0.0, no_skip=False, dry_run=True
+            )
+            with mock.patch("sys.stdout"):
+                rc = pas.run_loop(args, client=fake2)
+            self.assertEqual(rc, 0)
+            self.assertFalse(state_file.exists())
+            self.assertFalse((pathlib.Path(td) / "last_stop.json").exists())
+
+    def test_write_story_state_none_is_noop(self):
+        pas.write_story_state(None, state="combat", step=1, action="wait_combat", pid=123)  # must not raise
+
+
 class TestPCAutoStoryStopHandoff(unittest.TestCase):
     def _make_client(self):
         fake = mock.MagicMock()

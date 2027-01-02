@@ -291,6 +291,9 @@ class TestStoryCtlLifecycleAndNeutral(unittest.TestCase):
         self.assertFalse(ctl._is_auto_story_cmdline(r"D:\Lumine2\Stelle.exe pc_auto_story.py", "Stelle.exe"))
         self.assertFalse(ctl._is_auto_story_cmdline("python scripts/tools/story_ctl.py status", "python.exe"))
         self.assertTrue(ctl._is_auto_story_cmdline(r"D:\hsr-agent\.venv\Scripts\python.exe scripts\tools\pc_auto_story.py", "python.exe"))
+        self.assertTrue(ctl._is_tool_cmdline(r"python.exe scripts\tools\story_watchdog.py --interval-s 10", "python.exe", "story_watchdog.py"))
+        self.assertTrue(ctl._is_tool_cmdline(r"python.exe scripts\tools\story_hud.py", "python.exe", "story_hud.py"))
+        self.assertFalse(ctl._is_tool_cmdline("python.exe scripts\\tools\\story_hud.py", "python.exe", "pc_auto_story.py"))
 
         fake_cli = mock.MagicMock()
         fake_cli.neutral.return_value = {"ok": True}
@@ -304,12 +307,167 @@ class TestStoryCtlLifecycleAndNeutral(unittest.TestCase):
                 client=fake_cli,
                 pid_file=pathlib.Path(td) / "story_ctl.pid",
                 process_lister=lambda: procs,
+                hud_process_lister=lambda: [],
+                watchdog_process_lister=lambda: [],
                 stopper_fn=stopper,
+                manual_flag_file=pathlib.Path(td) / "manual_stop.flag",
+                state_file=pathlib.Path(td) / "story_state.json",
             )
         self.assertTrue(res["ok"])
         self.assertEqual(res["stopped_pids"], [666])
         stopper.assert_called_once_with(666, 5.0)
         fake_cli.neutral.assert_called_once()
+
+    def test_stop_writes_manual_flag_state_and_stops_hud_watchdog(self):
+        fake_cli = mock.MagicMock()
+        fake_cli.neutral.return_value = {"ok": True}
+        stopped: list[int] = []
+        stopper = mock.MagicMock(side_effect=lambda pid, t: stopped.append(pid) or True)
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            res = ctl.stop_auto_story(
+                client=fake_cli,
+                pid_file=root / "story_ctl.pid",
+                process_lister=lambda: [{"pid": 111, "name": "python.exe", "cmdline": "python pc_auto_story.py"}],
+                hud_process_lister=lambda: [{"pid": 222, "name": "python.exe", "cmdline": "python story_hud.py"}],
+                watchdog_process_lister=lambda: [{"pid": 333, "name": "python.exe", "cmdline": "python story_watchdog.py"}],
+                stopper_fn=stopper,
+                manual_flag_file=root / "manual_stop.flag",
+                state_file=root / "story_state.json",
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["stopped_pids"], [111, 333, 222])
+            self.assertEqual(res["stopped_watchdog_pids"], [333])
+            self.assertEqual(res["stopped_hud_pids"], [222])
+            self.assertTrue((root / "manual_stop.flag").is_file())
+            state = json.loads((root / "story_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["state"], "stopped")
+            self.assertEqual(state["action"], "manual_stop")
+            self.assertEqual(state["source"], "story_ctl.stop")
+
+    def test_start_clears_manual_flag_and_spawns_hud_watchdog(self):
+        fake = mock.MagicMock()
+        fake.host = "127.0.0.1"
+        fake.port = 27191
+        fake.status.return_value = {
+            "ok": True,
+            "input_enabled": True,
+            "target": {"pid": 1},
+            "details": {"width": 1920, "height": 1080},
+        }
+        proc = mock.MagicMock()
+        proc.pid = 4242
+        popen = mock.MagicMock(return_value=proc)
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            flag = root / "manual_stop.flag"
+            flag.write_text(json.dumps({"timestamp": "t", "source": "test"}), encoding="utf-8")
+            with mock.patch.object(ctl.os, "name", "nt"):
+                res = ctl.start_auto_story(
+                    client=fake,
+                    pid_file=root / "story_ctl.pid",
+                    log_file=root / "pc_auto_story.log",
+                    process_lister=lambda: [],
+                    hud_process_lister=lambda: [],
+                    watchdog_process_lister=lambda: [],
+                    popen_fn=popen,
+                    manual_flag_file=flag,
+                    state_file=root / "story_state.json",
+                    watchdog_pid_file=root / "story_watchdog.pid",
+                    watchdog_log_file=root / "story_watchdog.log",
+                    hud_log_file=root / "story_hud.log",
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["pid"], 4242)
+            self.assertTrue(res["hud"]["ok"])
+            self.assertEqual(res["hud_pid"], 4242)
+            self.assertTrue(res["watchdog"]["ok"])
+            self.assertEqual(res["watchdog_pid"], 4242)
+            self.assertFalse(flag.exists(), "stale manual-stop flag must be cleared on start")
+            state = json.loads((root / "story_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["state"], "running")
+            self.assertEqual(state["source"], "story_ctl.start")
+            self.assertEqual(res["watchdog"]["pid_file"], str(root / "story_watchdog.pid"))
+            self.assertTrue((root / "story_watchdog.pid").is_file())
+            # main + hud + watchdog spawns
+            self.assertEqual(popen.call_count, 3)
+
+    def test_watchdog_process_lifecycle(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            pid_file = root / "story_watchdog.pid"
+            proc = mock.MagicMock()
+            proc.pid = 777
+            popen = mock.MagicMock(return_value=proc)
+            res = ctl.start_watchdog_process(
+                pid_file=pid_file,
+                log_file=root / "story_watchdog.log",
+                process_lister=lambda: [],
+                popen_fn=popen,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["pid"], 777)
+            self.assertTrue(pid_file.is_file())
+            cmd = popen.call_args.args[0]
+            self.assertTrue(str(cmd[1]).endswith("story_watchdog.py"))
+            self.assertIn("--max-resumes", cmd)
+            self.assertIn("400", cmd)
+
+            # Already running (pid file alive) -> no second spawn
+            with mock.patch.object(ctl, "_pid_alive", return_value=True):
+                res2 = ctl.start_watchdog_process(
+                    pid_file=pid_file,
+                    log_file=root / "story_watchdog.log",
+                    process_lister=lambda: [],
+                    popen_fn=popen,
+                )
+            self.assertTrue(res2["already_running"])
+            self.assertEqual(popen.call_count, 1)
+
+            # Stop via process list
+            res3 = ctl.stop_watchdog_process(
+                pid_file=pid_file,
+                process_lister=lambda: [{"pid": 777, "name": "python.exe", "cmdline": "python story_watchdog.py"}],
+                stopper_fn=mock.MagicMock(return_value=True),
+            )
+            self.assertTrue(res3["ok"])
+            self.assertEqual(res3["stopped_pids"], [777])
+            self.assertFalse(pid_file.exists())
+
+    def test_summarize_watchdog_reports_state_and_manual_flag(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            pid_file = root / "story_watchdog.pid"
+            flag = root / "manual_stop.flag"
+
+            summary = ctl.summarize_watchdog(
+                pid_file=pid_file,
+                process_lister=lambda: None,
+                manual_flag_file=flag,
+            )
+            self.assertFalse(summary["running"])
+            self.assertIsNone(summary["pid"])
+            self.assertFalse(summary["manual_stop"])
+
+            pid_file.write_text(json.dumps({"pid": 321, "started_at": "2027-01-02T10:00:00+08:00"}), encoding="utf-8")
+            with mock.patch.object(ctl, "_pid_alive", return_value=True):
+                summary2 = ctl.summarize_watchdog(
+                    pid_file=pid_file,
+                    process_lister=lambda: None,
+                    manual_flag_file=flag,
+                )
+            self.assertTrue(summary2["running"])
+            self.assertEqual(summary2["pid"], 321)
+            self.assertEqual(summary2["started_at"], "2027-01-02T10:00:00+08:00")
+
+            flag.write_text(json.dumps({"timestamp": "t", "source": "test"}), encoding="utf-8")
+            summary3 = ctl.summarize_watchdog(
+                pid_file=pid_file,
+                process_lister=lambda: [],
+                manual_flag_file=flag,
+            )
+            self.assertFalse(summary3["running"])
+            self.assertTrue(summary3["manual_stop"])
 
 
     def test_start_uses_breakaway_and_falls_back_to_wmi_on_oserror(self):
@@ -328,6 +486,7 @@ class TestStoryCtlLifecycleAndNeutral(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             pid_file = pathlib.Path(td) / "story_ctl.pid"
             log_file = pathlib.Path(td) / "pc_auto_story.log"
+            aux = pathlib.Path(td) / "aux"
             with mock.patch.object(ctl.os, "name", "nt"):
                 res = ctl.start_auto_story(
                     client=fake,
@@ -335,6 +494,10 @@ class TestStoryCtlLifecycleAndNeutral(unittest.TestCase):
                     log_file=log_file,
                     process_lister=lambda: [],
                     popen_fn=popen_ok,
+                    start_hud=False,
+                    start_watchdog=False,
+                    manual_flag_file=aux / "manual_stop.flag",
+                    state_file=aux / "story_state.json",
                 )
             self.assertTrue(res["ok"])
             self.assertEqual(res["pid"], 43210)
@@ -353,6 +516,10 @@ class TestStoryCtlLifecycleAndNeutral(unittest.TestCase):
                     log_file=log_file,
                     process_lister=lambda: [],
                     popen_fn=popen_fail,
+                    start_hud=False,
+                    start_watchdog=False,
+                    manual_flag_file=aux / "manual_stop.flag",
+                    state_file=aux / "story_state.json",
                 )
             self.assertTrue(res_wmi["ok"])
             self.assertEqual(res_wmi["pid"], 54321)
