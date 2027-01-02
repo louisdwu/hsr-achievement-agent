@@ -275,5 +275,91 @@ class TestHudMutex(unittest.TestCase):
         self.assertEqual(released, [99], "None handle must be a no-op")
 
 
+class TestAnchorModeDecision(unittest.TestCase):
+    def test_taskbar_mode_when_shell_traywnd_found(self):
+        self.assertEqual(hud.decide_hud_anchor_mode(os_name="nt", taskbar_rect=(0, 1392, 2560, 48)), "taskbar")
+
+    def test_fallback_when_taskbar_missing_or_non_windows(self):
+        self.assertEqual(hud.decide_hud_anchor_mode(os_name="nt", taskbar_rect=None), "fallback")
+        self.assertEqual(hud.decide_hud_anchor_mode(os_name="Linux", taskbar_rect=(0, 1392, 2560, 48)), "fallback")
+
+
+class TestHudWidthClamp(unittest.TestCase):
+    def test_defaults_inside_range(self):
+        self.assertGreaterEqual(hud.HUD_WIDTH_DEFAULT, hud.HUD_WIDTH_MIN)
+        self.assertLessEqual(hud.HUD_WIDTH_DEFAULT, hud.HUD_WIDTH_MAX)
+
+    def test_clamp_ranges(self):
+        self.assertEqual(hud.clamp_hud_width(50), hud.HUD_WIDTH_MIN)
+        self.assertEqual(hud.clamp_hud_width(9999), hud.HUD_WIDTH_MAX)
+        self.assertEqual(hud.clamp_hud_width(360), 360)
+
+    def test_clamp_bad_values_fall_back_to_default(self):
+        self.assertEqual(hud.clamp_hud_width(None), hud.HUD_WIDTH_DEFAULT)
+        self.assertEqual(hud.clamp_hud_width("abc"), hud.HUD_WIDTH_DEFAULT)
+
+
+class TestTaskbarLayout(unittest.TestCase):
+    TB = (0, 1392, 2560, 48)  # x, y, w, h
+
+    def test_default_x_centers_blank_segment_between_rebar_and_tray(self):
+        rebar = (0, 1392, 900, 48)
+        tray = (2300, 1392, 260, 48)
+        x = hud.default_taskbar_x(taskbar_rect=self.TB, rebar_rect=rebar, tray_rect=tray, hud_w=420)
+        # blank segment: [900, 2300] -> 1400 wide -> centered strip
+        self.assertEqual(x, 900 + (1400 - 420) // 2)
+
+    def test_default_x_falls_back_to_taskbar_center_when_children_missing(self):
+        x = hud.default_taskbar_x(taskbar_rect=self.TB, hud_w=420)
+        self.assertEqual(x, (2560 - 420) // 2)
+
+    def test_default_x_falls_back_when_blank_too_narrow(self):
+        rebar = (0, 1392, 1100, 48)
+        tray = (2000, 1392, 560, 48)  # blank = 900 < 420? no -> use 1100-wide blank for tiny width instead
+        x_wide = hud.default_taskbar_x(taskbar_rect=self.TB, rebar_rect=rebar, tray_rect=tray, hud_w=1000)
+        self.assertEqual(x_wide, (2560 - 1000) // 2)
+
+    def test_clamp_taskbar_x_keeps_strip_inside_taskbar(self):
+        self.assertEqual(hud.clamp_taskbar_x(-50, self.TB, 400), 0)
+        self.assertEqual(hud.clamp_taskbar_x(5000, self.TB, 400), 2560 - 400)
+        self.assertEqual(hud.clamp_taskbar_x(1000, self.TB, 400), 1000)
+        self.assertEqual(hud.clamp_taskbar_x(None, self.TB, 400), 0)
+
+
+class TestHudLayoutPersistence(unittest.TestCase):
+    def test_missing_or_invalid_file_returns_none(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            self.assertIsNone(hud.load_hud_layout(root / "nope.json"))
+            (root / "bad.json").write_text("not json", encoding="utf-8")
+            self.assertIsNone(hud.load_hud_layout(root / "bad.json"))
+            (root / "empty.json").write_text(json.dumps({}), encoding="utf-8")
+            self.assertIsNone(hud.load_hud_layout(root / "empty.json"))
+
+    def test_save_then_load_roundtrip_with_clamped_width(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "pc_bridge" / "story_hud_layout.json"
+            self.assertTrue(hud.save_hud_layout(path, x=1234, width=99999))
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(data["x"], 1234)
+            self.assertEqual(data["width"], hud.HUD_WIDTH_MAX)
+            layout = hud.load_hud_layout(path)
+            self.assertEqual(layout, {"x": 1234, "width": hud.HUD_WIDTH_MAX})
+
+    def test_load_drops_non_int_x_and_clamps_width(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "layout.json"
+            path.write_text(json.dumps({"x": "oops", "width": 10}), encoding="utf-8")
+            self.assertEqual(hud.load_hud_layout(path), {"width": hud.HUD_WIDTH_MIN})
+            path.write_text(json.dumps({"x": 77, "width": "bad"}), encoding="utf-8")
+            self.assertEqual(hud.load_hud_layout(path), {"x": 77})
+
+    def test_save_survives_missing_parent_dirs(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "a" / "b" / "story_hud_layout.json"
+            self.assertTrue(hud.save_hud_layout(path, x=5, width=300))
+            self.assertEqual(hud.load_hud_layout(path), {"x": 5, "width": 300})
+
+
 if __name__ == "__main__":
     unittest.main()

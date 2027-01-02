@@ -1,23 +1,30 @@
 #!/usr/bin/env python3
-"""HUD status strip for `pc_auto_story.py` (Windows tkinter, click-through).
+"""HUD status strip for `pc_auto_story.py` (Windows tkinter).
 
 ⚠️ 仅限本地使用，不允许提交上游 PR（local-only; DO NOT include in upstream PRs）。
 
-A borderless always-on-top semi-transparent tkinter strip. By default it sits
-at the bottom-center of the primary monitor's work area, just above the
-taskbar (`--anchor top` restores the old overlay on the top edge of the
-StarRail game window). Runs as a detached process (spawned by
-`story_ctl start` via a session-aware channel, or standalone:
-`python scripts/tools/story_hud.py`), refreshing every second from
-`cache/pc_bridge/story_state.json`:
+By default the strip is **embedded in the main-desktop taskbar itself**: it
+snaps onto the blank segment between the pinned icons and the tray
+(Shell_TrayWnd), the same height as the taskbar, topmost so the taskbar never
+covers it. Drag the body to move it, drag its left/right edge to resize
+(120-800 px); position + width persist to `cache/pc_bridge/story_hud_layout.json`.
+
+If Shell_TrayWnd cannot be found (non-Windows / unusual shell), `--anchor
+bottom` (default) falls back to a strip just above the taskbar and `--anchor
+top` to the legacy overlay on the game window's top edge.
+
+Runs as a detached process (spawned by `story_ctl start` via a session-aware
+channel, or standalone: `python scripts/tools/story_hud.py`), refreshing every
+second from `cache/pc_bridge/story_state.json`:
 
   - updated within 15s          -> green  自动剧情中 · step N · <action>
   - expired + recent auto stop  -> orange 已自动停止：<reason>（监工恢复中）
   - manual stop marker          -> red    已停止（人工）
   - no state file / watchdog off-> gray   监工未运行
 
-The strip is WS_EX_LAYERED|WS_EX_TRANSPARENT so clicks pass through, and a
-single line of short text (truncated with an ellipsis when too long).
+In the taskbar the strip is clickable/draggable (no WS_EX_TRANSPARENT); the
+fallback strip keeps click-through. Single line of short text (truncated with
+an ellipsis when too long). Colors: green/gray/orange/red as above.
 
 Single instance: guarded by the per-session named mutex `Local\\StoryHUD_Mutex`
 (see acquire_hud_mutex) — a second instance in the same session exits at once.
@@ -50,6 +57,7 @@ DEFAULT_STATE_FILE = ROOT_DIR / "cache" / "pc_bridge" / "story_state.json"
 DEFAULT_WATCHDOG_PID_FILE = ROOT_DIR / "cache" / "pc_bridge" / "story_watchdog.pid"
 DEFAULT_MANUAL_FLAG_FILE = ROOT_DIR / "cache" / "pc_bridge" / "manual_stop.flag"
 DEFAULT_STOP_FILE = ROOT_DIR / "cache" / "pc_bridge" / "last_stop.json"
+DEFAULT_LAYOUT_FILE = ROOT_DIR / "cache" / "pc_bridge" / "story_hud_layout.json"
 
 HUD_FRESH_S = 15.0
 HUD_COLORS = {
@@ -59,12 +67,20 @@ HUD_COLORS = {
     "gray": "#9ca3af",
 }
 HUD_BG = "#101014"
-# Slim strip pinned just above the taskbar (~28-36 px tall).
+# Slim strip: embedded in the taskbar by default, ~30 px in the fallback mode.
 HUD_FONT = ("Microsoft YaHei UI", 12, "bold")
 HUD_TEXT_MAX_LEN = 64
 HUD_MUTEX_NAME = r"Local\StoryHUD_Mutex"
 DEFAULT_ANCHOR = "bottom"
 HUD_FALLBACK_TASKBAR_H = 48
+
+TRAY_WINDOW_CLASS = "Shell_TrayWnd"
+TRAY_NOTIFY_CLASS = "TrayNotifyWnd"
+REBAR_CLASS = "ReBarWindow32"
+HUD_WIDTH_MIN = 120
+HUD_WIDTH_MAX = 800
+HUD_WIDTH_DEFAULT = 420
+HUD_RESIZE_EDGE_PX = 6
 
 
 def read_json_file(path: pathlib.Path | str) -> dict[str, Any] | None:
@@ -214,8 +230,12 @@ def screen_size() -> tuple[int, int] | None:
         return None
 
 
-def _set_click_through(hwnd: int) -> bool:
-    """Apply WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW so clicks pass through."""
+def _set_click_through(hwnd: int, *, click_through: bool = True) -> bool:
+    """Apply WS_EX_LAYERED|WS_EX_TOOLWINDOW (+WS_EX_TRANSPARENT when click_through).
+
+    The taskbar-embedded mode passes click_through=False so the strip can be
+    dragged; the fallback strip keeps the pass-through overlay behavior.
+    """
     import ctypes
 
     user32 = _user32()
@@ -229,7 +249,10 @@ def _set_click_through(hwnd: int) -> bool:
     set_long = getattr(user32, "SetWindowLongPtrW", None) or user32.SetWindowLongW
     try:
         style = get_long(hwnd, GWL_EXSTYLE)
-        set_long(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW)
+        extra = WS_EX_LAYERED | WS_EX_TOOLWINDOW
+        if click_through:
+            extra |= WS_EX_TRANSPARENT
+        set_long(hwnd, GWL_EXSTYLE, style | extra)
         return True
     except Exception:
         return False
@@ -360,10 +383,171 @@ def compute_hud_position(
     return 40, 8
 
 
-def build_and_run(*, refresh_s: float = 1.0, alpha: float = 0.85, anchor: str = DEFAULT_ANCHOR) -> None:  # pragma: no cover - GUI loop
-    """Create the tkinter strip and run the 1s refresh loop (never returns)."""
+# --- Taskbar embedding: find Shell_TrayWnd and its blank middle segment ---
+
+def _new_rect():
+    import ctypes
+
+    class _RECT(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+    return _RECT()
+
+
+def _rect_to_tuple(rect) -> tuple[int, int, int, int]:
+    return (
+        int(rect.left),
+        int(rect.top),
+        max(1, int(rect.right - rect.left)),
+        max(1, int(rect.bottom - rect.top)),
+    )
+
+
+def find_taskbar_rect() -> tuple[int, int, int, int] | None:
+    """(x, y, w, h) of the main-desktop taskbar (Shell_TrayWnd), or None."""
+    import ctypes
+
+    user32 = _user32()
+    if user32 is None:
+        return None
+    try:
+        hwnd = user32.FindWindowW(TRAY_WINDOW_CLASS, None)
+        if not hwnd:
+            return None
+        rect = _new_rect()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+        return _rect_to_tuple(rect)
+    except Exception:
+        return None
+
+
+def find_taskbar_child_rects() -> tuple[tuple[int, int, int, int] | None, tuple[int, int, int, int] | None]:
+    """(rebar_rect, tray_rect): pinned-icon area and tray/clock area of the taskbar."""
+    import ctypes
+
+    user32 = _user32()
+    if user32 is None:
+        return None, None
+    try:
+        hwnd = user32.FindWindowW(TRAY_WINDOW_CLASS, None)
+        if not hwnd:
+            return None, None
+        out: list[tuple[int, int, int, int] | None] = []
+        for cls in (REBAR_CLASS, TRAY_NOTIFY_CLASS):
+            child = user32.FindWindowExW(hwnd, None, cls, None)
+            if not child:
+                out.append(None)
+                continue
+            child_rect = _new_rect()
+            if user32.GetWindowRect(child, ctypes.byref(child_rect)):
+                out.append(_rect_to_tuple(child_rect))
+            else:
+                out.append(None)
+        return out[0], out[1]
+    except Exception:
+        return None, None
+
+
+def decide_hud_anchor_mode(*, os_name: str, taskbar_rect: tuple[int, int, int, int] | None) -> str:
+    """Pure decision: 'taskbar' when Shell_TrayWnd exists, else 'fallback'."""
+    if os_name != "nt":
+        return "fallback"
+    return "taskbar" if taskbar_rect is not None else "fallback"
+
+
+def clamp_hud_width(width: Any) -> int:
+    """Width stays inside [HUD_WIDTH_MIN, HUD_WIDTH_MAX]."""
+    try:
+        w = int(width)
+    except (TypeError, ValueError):
+        return HUD_WIDTH_DEFAULT
+    return max(HUD_WIDTH_MIN, min(HUD_WIDTH_MAX, w))
+
+
+def clamp_taskbar_x(x: Any, taskbar_rect: tuple[int, int, int, int], hud_w: int) -> int:
+    """Saved x clamped so the strip stays inside the taskbar rectangle."""
+    tl, _tt, tw, _th = taskbar_rect
+    try:
+        value = int(x)
+    except (TypeError, ValueError):
+        value = tl
+    return max(tl, min(tl + max(0, tw - max(1, int(hud_w))), value))
+
+
+def default_taskbar_x(
+    *,
+    taskbar_rect: tuple[int, int, int, int],
+    rebar_rect: tuple[int, int, int, int] | None = None,
+    tray_rect: tuple[int, int, int, int] | None = None,
+    hud_w: int = HUD_WIDTH_DEFAULT,
+) -> int:
+    """Center of the blank taskbar segment between the pinned icons and the tray.
+
+    Falls back to the taskbar center when the children cannot be inspected or
+    the blank segment is narrower than the strip.
+    """
+    tl, _tt, tw, _th = taskbar_rect
+    hud_w = max(1, int(hud_w))
+    left_bound = tl
+    if rebar_rect is not None:
+        left_bound = max(tl, rebar_rect[0] + rebar_rect[2])
+    right_bound = tl + tw
+    if tray_rect is not None:
+        right_bound = min(tl + tw, tray_rect[0])
+    blank = right_bound - left_bound
+    if blank < hud_w:
+        return tl + max(0, (tw - hud_w) // 2)
+    return left_bound + (blank - hud_w) // 2
+
+
+def load_hud_layout(path: pathlib.Path | str) -> dict[str, Any] | None:
+    """Load persisted {"x", "width"}; None/invalid fields are dropped, width clamped."""
+    payload = read_json_file(path)
+    if payload is None:
+        return None
+    layout: dict[str, Any] = {}
+    x = payload.get("x")
+    if isinstance(x, int) and not isinstance(x, bool):
+        layout["x"] = x
+    width = payload.get("width")
+    if isinstance(width, (int, float)) and not isinstance(width, bool):
+        layout["width"] = clamp_hud_width(width)
+    if not layout:
+        return None
+    return layout
+
+
+def save_hud_layout(path: pathlib.Path | str, *, x: int, width: int) -> bool:
+    """Persist {"x", "width"} (width clamped) to the layout JSON atomically."""
+    try:
+        path = pathlib.Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": 1,
+            "x": int(x),
+            "width": clamp_hud_width(width),
+        }
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(path)
+        return True
+    except Exception:
+        return False
+
+
+def build_and_run(*, refresh_s: float = 1.0, alpha: float = 0.85, anchor: str = DEFAULT_ANCHOR, layout_file: pathlib.Path | str = DEFAULT_LAYOUT_FILE) -> None:  # pragma: no cover - GUI loop
+    """Create the strip and run the 1s refresh loop (never returns).
+
+    Taskbar mode (Shell_TrayWnd found): embedded in the taskbar, height =
+    taskbar height, draggable horizontally, resizable via left/right edge
+    (120-800 px), layout persisted to `layout_file`. Fallback mode: click-
+    through strip above the taskbar (`--anchor bottom`) or on the game window
+    (`--anchor top`).
+    """
     import tkinter as tk
 
+    layout = load_hud_layout(layout_file) or {}
     root = tk.Tk()
     root.overrideredirect(True)
     root.attributes("-topmost", True)
@@ -379,37 +563,137 @@ def build_and_run(*, refresh_s: float = 1.0, alpha: float = 0.85, anchor: str = 
         font=HUD_FONT,
         fg=HUD_COLORS["gray"],
         bg=HUD_BG,
-        padx=14,
-        pady=5,
+        padx=10,
+        pady=4,
     )
-    label.pack()
+    label.pack(fill="both", expand=True)
 
     root.update_idletasks()
-    try:
-        hwnd = root.winfo_id()
-        user32 = _user32()
-        if user32 is not None:
-            parent = user32.GetParent(hwnd)
-            _set_click_through(parent or hwnd)
-    except Exception:
-        pass
+
+    st: dict[str, Any] = {
+        "style": "none",  # "none" | "through" | "solid"
+        "dragging": False,
+        "edge": None,
+        "press_x": 0,
+        "orig_x": 0,
+        "orig_w": 0,
+        "x": layout.get("x"),
+        "w": layout.get("width"),
+    }
+    hwnd0 = root.winfo_id()
+
+    def sync_style(desired: str) -> None:
+        if st["style"] == desired:
+            return
+        apply_style(click_through=(desired == "through"))
+        st["style"] = desired
+
+    def apply_style(*, click_through: bool) -> None:
+        try:
+            user32 = _user32()
+            if user32 is not None:
+                parent = user32.GetParent(hwnd0)
+                _set_click_through(parent or hwnd0, click_through=click_through)
+        except Exception:
+            pass
+
+    def place_taskbar(tb: tuple[int, int, int, int]) -> None:
+        tl, tt, tw, th = tb
+        if st["w"] is None:
+            st["w"] = HUD_WIDTH_DEFAULT
+        if st["x"] is None:
+            rebar, tray = find_taskbar_child_rects()
+            st["x"] = default_taskbar_x(taskbar_rect=tb, rebar_rect=rebar, tray_rect=tray, hud_w=int(st["w"]))
+        w = clamp_hud_width(st["w"])
+        x = clamp_taskbar_x(st["x"], tb, w)
+        st["x"], st["w"] = x, w
+        root.geometry(f"{w}x{th}+{x}+{tt}")
+
+    def place_fallback() -> None:
+        w = max(1, root.winfo_reqwidth())
+        h = max(1, root.winfo_reqheight())
+        pos = compute_hud_position(
+            anchor=anchor,
+            hud_w=w,
+            hud_h=h,
+            game_rect=find_game_window_rect(),
+            screen=screen_size(),
+            work_area=primary_work_area(),
+        )
+        root.geometry(f"{w}x{h}+{max(0, pos[0])}+{max(0, pos[1])}")
+
+    def on_press(e) -> None:
+        w = root.winfo_width()
+        if e.x <= HUD_RESIZE_EDGE_PX:
+            st["edge"] = "left"
+        elif e.x >= w - HUD_RESIZE_EDGE_PX:
+            st["edge"] = "right"
+        else:
+            st["edge"] = "body"
+        st["dragging"] = True
+        st["press_x"] = int(e.x_root)
+        st["orig_x"] = root.winfo_x()
+        st["orig_w"] = root.winfo_width()
+
+    def on_drag(e) -> None:
+        if not st["dragging"]:
+            return
+        try:
+            dx = int(e.x_root) - int(st["press_x"])
+        except Exception:
+            return
+        if st["edge"] == "body":
+            tb = find_taskbar_rect()
+            new_x = st["orig_x"] + dx
+            if tb is not None:
+                new_x = clamp_taskbar_x(new_x, tb, root.winfo_width())
+            st["x"] = new_x
+            root.geometry(f"+{max(0, new_x)}+{root.winfo_y()}")
+        elif st["edge"] == "right":
+            st["w"] = clamp_hud_width(st["orig_w"] + dx)
+            root.geometry(f"{int(st['w'])}x{root.winfo_height()}+{root.winfo_x()}+{root.winfo_y()}")
+        elif st["edge"] == "left":
+            new_w = clamp_hud_width(st["orig_w"] - dx)
+            st["x"] = st["orig_x"] + (st["orig_w"] - new_w)
+            root.geometry(f"{new_w}x{root.winfo_height()}+{max(0, int(st['x']))}+{root.winfo_y()}")
+
+    def on_release(e) -> None:
+        if not st["dragging"]:
+            return
+        st["dragging"] = False
+        st["edge"] = None
+        st["x"] = root.winfo_x()
+        st["w"] = root.winfo_width()
+        save_hud_layout(layout_file, x=int(st["x"]), width=int(st["w"]))
+
+    def on_hover(e) -> None:
+        if st["dragging"]:
+            return
+        try:
+            w = root.winfo_width()
+            near_edge = e.x <= HUD_RESIZE_EDGE_PX or e.x >= w - HUD_RESIZE_EDGE_PX
+            root.configure(cursor="sb_h_double_arrow" if near_edge else "hand2")
+        except Exception:
+            pass
+
+    root.bind("<ButtonPress-1>", on_press)
+    root.bind("<B1-Motion>", on_drag)
+    root.bind("<ButtonRelease-1>", on_release)
+    root.bind("<Motion>", on_hover)
 
     def tick() -> None:
         try:
             view = compute_view()
             label.configure(text=view["text"], fg=HUD_COLORS.get(view["color"], HUD_COLORS["gray"]))
             root.update_idletasks()
-            w = max(1, root.winfo_reqwidth())
-            h = max(1, root.winfo_reqheight())
-            pos = compute_hud_position(
-                anchor=anchor,
-                hud_w=w,
-                hud_h=h,
-                game_rect=find_game_window_rect(),
-                screen=screen_size(),
-                work_area=primary_work_area(),
-            )
-            root.geometry(f"+{max(0, pos[0])}+{max(0, pos[1])}")
+            if not st["dragging"]:
+                tb = find_taskbar_rect()
+                if tb is not None:
+                    sync_style("solid")
+                    place_taskbar(tb)
+                else:
+                    sync_style("through")
+                    place_fallback()
         except Exception:
             pass
         root.after(max(100, int(refresh_s * 1000)), tick)
@@ -426,7 +710,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--anchor",
         choices=("top", "bottom"),
         default=DEFAULT_ANCHOR,
-        help="bottom = strip above the taskbar on the main desktop (default); top = legacy overlay on the game window",
+        help="fallback placement only (used when Shell_TrayWnd is unavailable): bottom = strip above the taskbar (default); top = legacy overlay on the game window",
     )
     ap.add_argument("--print-once", action="store_true", help="Print the current view JSON and exit (no GUI)")
     return ap
