@@ -58,6 +58,27 @@ python3 scripts/tools/teleport.py --backend pc_bridge --anchor "奥帝购物中�
 > **分辨率说明**：`hsr-agent` 原生参考空间为 **`2560×1440`（16:9）**，`ui_coords.py` / `observe.py` / `teleport.py` / `pc_auto_story.py` 会按抓图实际尺寸自动等比缩放到任意 16:9 分辨率（包括子桌面低配 `1920×1080`）。原有的 `scripts/tools/auto_story.py` 仅适配 Android 手柄 `1280×720`，PC 子桌面请使用 `pc_auto_story.py` 或一键启动器。
 > **监工分工规范**：`pc_auto_story.py` 常驻主跑、`Lumine2-9070GRE` 按需脱困与在线监工交接契约（`last_stop.json`）见 [story-supervisor-spec.md](story-supervisor-spec.md)。
 
+### 轻量监工控制接口（`scripts/tools/story_ctl.py`，仅限本地 / 勿提上游 PR）
+
+减少在线监工反复 `snap` 截图与 Token 消耗：
+
+```powershell
+# 纯 JSON 状态汇总（bridge / auto_story / last_stop / audit，不抓图）
+python scripts/tools/story_ctl.py status [--audit-dir PATH]
+
+# 仅在需要视觉判断绕圈/解谜时，拼 1 张 960x540 的 2x2 对比图并输出紧凑 JSON
+python scripts/tools/story_ctl.py sheet [--count 4 --interval-s 2.0]
+python scripts/tools/story_ctl.py sheet --images f1.jpg f2.jpg f3.jpg f4.jpg --out cache/pc_bridge/watchdog_sheet.jpg
+
+# 安全启停与按键复位（绝不杀 StarRail.exe / Stelle.exe）
+python scripts/tools/story_ctl.py start [--max-steps 300 --max-minutes 30 --no-skip --no-focus]
+python scripts/tools/story_ctl.py stop
+python scripts/tools/story_ctl.py neutral
+
+# 静默巡检：仅在退出 / 失联 / input_enabled=false / audit 停顿超时 / 到达 max-minutes 时输出 1 条 JSON 并退出
+python scripts/tools/story_ctl.py watch --interval-s 15 --stall-warn-s 90 --max-minutes 30
+```
+
 ## 5. 协议与安全边界
 
 - **6 片 30 Hz 固定契约**：每个动作 batch 为 `200 ms`；`dx/dy ∈ [-10000, 10000]`、`wheel ∈ [-120, 120]`（`pc_bridge.py` 在 `plan_action` 中会将滚轮格数乘以 `120`，适配器已自动将 Win32 `±120` 单位归一为格数）。

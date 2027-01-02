@@ -1,0 +1,316 @@
+"""Offline unit tests for scripts/tools/story_ctl.py."""
+from __future__ import annotations
+
+import io
+import json
+import pathlib
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from PIL import Image
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+TOOLS_DIR = SCRIPTS_DIR / "tools"
+for _p in (str(SCRIPTS_DIR), str(TOOLS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import story_ctl as ctl  # noqa: E402
+from backends import pc_bridge as pcb  # noqa: E402
+
+
+class TestStoryCtlStatus(unittest.TestCase):
+    def test_status_aggregates_bridge_auto_story_last_stop_and_audit(self):
+        fake_client = mock.MagicMock()
+        fake_client.host = "127.0.0.1"
+        fake_client.port = 27191
+        fake_client.status.return_value = {
+            "ok": True,
+            "backend": "pc_win32",
+            "input_enabled": True,
+            "target": {"pid": 4321},
+            "details": {"width": 1920, "height": 1080, "cursor": [960, 540]},
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            stop_file = root / "last_stop.json"
+            stop_payload = {"ok": False, "reason": "stall-limit", "steps_run": 42}
+            stop_file.write_text(json.dumps(stop_payload), encoding="utf-8")
+
+            audit_dir = root / "audit"
+            audit_dir.mkdir()
+            jsonl = audit_dir / "activity.jsonl"
+            # Gaps: 2s, 10s, 4s, 6s, 20s -> median=6.0, max=20.0
+            epochs = [1000, 1002, 1012, 1016, 1022, 1042]
+            lines = [
+                json.dumps(
+                    {
+                        "ts": f"2027-01-02T16:00:{i:02d}.000+08:00",
+                        "epoch_ms": ep * 1000,
+                        "component": "pc_bridge",
+                        "event": "cmd",
+                        "caller": "rpc",
+                        "summary": f"step {i}",
+                    }
+                )
+                for i, ep in enumerate(epochs)
+            ]
+            jsonl.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            procs = [{"pid": 9999, "name": "python.exe", "started_at": "2027-01-02T15:59:00+00:00", "cmdline": "python pc_auto_story.py"}]
+            st = ctl.collect_status(
+                client=fake_client,
+                audit_dir=audit_dir,
+                stop_file=stop_file,
+                process_lister=lambda: procs,
+                now_s=1052.0,
+            )
+
+        self.assertTrue(st["bridge"]["ok"])
+        self.assertTrue(st["bridge"]["input_enabled"])
+        self.assertEqual(st["bridge"]["resolution"], [1920, 1080])
+        self.assertEqual(st["bridge"]["pid"], 4321)
+        self.assertEqual(st["bridge"]["cursor"], [960, 540])
+        self.assertTrue(st["auto_story"]["running"])
+        self.assertEqual(st["auto_story"]["pid"], 9999)
+        self.assertEqual(st["last_stop"], stop_payload)
+        self.assertEqual(len(st["audit"]["recent"]), 5)
+        self.assertEqual(st["audit"]["max_gap_s"], 20.0)
+        self.assertEqual(st["audit"]["median_gap_s"], 6.0)
+        self.assertEqual(st["audit"]["idle_s"], 10.0)
+        fake_client.capture_pil_image.assert_not_called()
+
+    def test_status_degrades_gracefully_when_missing_or_offline(self):
+        fake_client = mock.MagicMock()
+        fake_client.host = "127.0.0.1"
+        fake_client.port = 27191
+        fake_client.status.side_effect = pcb.PCBridgeError("refused")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            st = ctl.collect_status(
+                client=fake_client,
+                audit_dir=root / "nonexistent_audit",
+                stop_file=root / "missing_stop.json",
+                process_lister=lambda: None,
+            )
+
+        self.assertFalse(st["bridge"]["ok"])
+        self.assertIsNone(st["bridge"]["input_enabled"])
+        self.assertIsNone(st["auto_story"])
+        self.assertIsNone(st["last_stop"])
+        self.assertIsNone(st["audit"])
+
+
+class TestStoryCtlSheet(unittest.TestCase):
+    def test_offline_sheet_stitches_four_images_to_960x540(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            colors = [(20, 30, 40), (20, 30, 40), (220, 60, 40), (40, 200, 120)]
+            paths = []
+            for i, col in enumerate(colors):
+                p = root / f"f{i}.png"
+                Image.new("RGB", (1920, 1080), color=col).save(p)
+                paths.append(str(p))
+
+            out_path = root / "watchdog_sheet.jpg"
+            res = ctl.build_offline_sheet(paths, out_path=out_path)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["mode"], "offline")
+            self.assertEqual(res["size"], [960, 540])
+            self.assertEqual(res["frame_count"], 4)
+            self.assertEqual(res["verdict"], "moving")
+            self.assertFalse(res["stalled"])
+            self.assertIsNone(res["frames"][0]["delta"])
+            self.assertAlmostEqual(res["frames"][1]["delta"], 0.0, delta=0.5)
+            self.assertGreater(res["frames"][2]["delta"], 50.0)
+            self.assertTrue(out_path.is_file())
+            with Image.open(out_path) as sheet:
+                self.assertEqual(sheet.size, (960, 540))
+
+    def test_offline_sheet_static_verdict(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            paths = []
+            for i in range(4):
+                p = root / f"s{i}.jpg"
+                Image.new("RGB", (1280, 720), color=(80, 80, 80)).save(p)
+                paths.append(str(p))
+            out_path = root / "static.jpg"
+            res = ctl.build_offline_sheet(paths, out_path=out_path)
+            self.assertEqual(res["verdict"], "static")
+            self.assertTrue(res["stalled"])
+            self.assertEqual(res["size"], [960, 540])
+
+    def test_sheet_cli_outputs_compact_json_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            p1 = root / "a.png"
+            p2 = root / "b.png"
+            Image.new("RGB", (640, 360), color=(10, 10, 10)).save(p1)
+            Image.new("RGB", (640, 360), color=(100, 100, 100)).save(p2)
+            out_path = root / "sheet.jpg"
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = ctl.main(["sheet", "--images", str(p1), str(p2), "--out", str(out_path)])
+            self.assertEqual(rc, 0)
+            data = json.loads(buf.getvalue().strip())
+            self.assertEqual(data["size"], [960, 540])
+            self.assertEqual(data["frame_count"], 2)
+
+
+class TestStoryCtlWatch(unittest.TestCase):
+    def _healthy_status(self) -> dict:
+        return {
+            "bridge": {"ok": True, "input_enabled": True, "resolution": [1920, 1080], "pid": 100},
+            "auto_story": {"running": True, "pid": 200},
+            "last_stop": None,
+            "audit": {"max_gap_s": 2.0, "median_gap_s": 0.5, "idle_s": 1.0},
+        }
+
+    def test_watch_triggers_on_auto_story_exit(self):
+        exited = self._healthy_status()
+        exited["auto_story"] = {"running": False, "pid": None}
+        exited["last_stop"] = {"ok": False, "reason": "stall-limit"}
+        seq = [self._healthy_status(), exited]
+        it = iter(seq)
+        t = [0.0]
+        rc, payload = ctl.watch_loop(
+            interval_s=1.0,
+            stall_warn_s=90.0,
+            max_minutes=30.0,
+            save_sheet=False,
+            status_fn=lambda: next(it),
+            sleep_fn=lambda dt: t.__setitem__(0, t[0] + dt),
+            monotonic_fn=lambda: t[0],
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(payload["event"], "auto_story_exited")
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["status"]["last_stop"]["reason"], "stall-limit")
+        self.assertEqual(payload["checks"], 2)
+
+    def test_watch_triggers_on_bridge_disconnect_and_input_disabled(self):
+        disc = self._healthy_status()
+        disc["bridge"] = {"ok": False, "error": "connection refused", "input_enabled": None}
+        rc, payload = ctl.watch_loop(
+            save_sheet=True,
+            status_fn=lambda: disc,
+            sheet_fn=mock.MagicMock(side_effect=AssertionError("must not snap offline")),
+            monotonic_fn=lambda: 0.0,
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(payload["event"], "bridge_disconnected")
+
+        ro = self._healthy_status()
+        ro["bridge"]["input_enabled"] = False
+        sheet_mock = mock.MagicMock(return_value={"ok": True, "path": "sheet.jpg"})
+        rc2, payload2 = ctl.watch_loop(
+            save_sheet=True,
+            status_fn=lambda: ro,
+            sheet_fn=sheet_mock,
+            monotonic_fn=lambda: 0.0,
+        )
+        self.assertEqual(rc2, 1)
+        self.assertEqual(payload2["event"], "bridge_input_disabled")
+        sheet_mock.assert_called_once()
+        self.assertEqual(payload2["sheet"]["path"], "sheet.jpg")
+
+    def test_watch_triggers_on_audit_stall_and_max_minutes(self):
+        stalled = self._healthy_status()
+        stalled["audit"] = {"max_gap_s": 120.5, "median_gap_s": 1.0, "idle_s": 5.0}
+        rc, payload = ctl.watch_loop(
+            stall_warn_s=90.0,
+            save_sheet=False,
+            status_fn=lambda: stalled,
+            monotonic_fn=lambda: 0.0,
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(payload["event"], "audit_stall")
+
+        t = [0.0]
+        rc2, payload2 = ctl.watch_loop(
+            interval_s=10.0,
+            stall_warn_s=90.0,
+            max_minutes=0.25,  # 15s
+            save_sheet=False,
+            status_fn=self._healthy_status,
+            sleep_fn=lambda dt: t.__setitem__(0, t[0] + dt),
+            monotonic_fn=lambda: t[0],
+        )
+        self.assertEqual(rc2, 0)
+        self.assertEqual(payload2["event"], "max_minutes")
+        self.assertTrue(payload2["ok"])
+
+
+class TestStoryCtlLifecycleAndNeutral(unittest.TestCase):
+    def test_neutral_success_and_error(self):
+        ok_cli = mock.MagicMock()
+        ok_cli.neutral.return_value = {"ok": True, "held": []}
+        res = ctl.send_neutral(client=ok_cli)
+        self.assertTrue(res["ok"])
+        ok_cli.neutral.assert_called_once()
+
+        err_cli = mock.MagicMock()
+        err_cli.neutral.side_effect = pcb.PCBridgeError("offline")
+        res2 = ctl.send_neutral(client=err_cli)
+        self.assertFalse(res2["ok"])
+        self.assertIn("offline", res2["error"])
+
+    def test_start_rejects_duplicate_and_disabled_input(self):
+        fake = mock.MagicMock()
+        fake.host = "127.0.0.1"
+        fake.port = 27191
+        fake.status.return_value = {
+            "ok": True,
+            "input_enabled": False,
+            "target": {"pid": 1},
+            "details": {"width": 1920, "height": 1080},
+        }
+        res_ro = ctl.start_auto_story(client=fake, process_lister=lambda: [], popen_fn=mock.MagicMock())
+        self.assertFalse(res_ro["ok"])
+        self.assertIn("input_enabled", res_ro["error"])
+
+        fake.status.return_value["input_enabled"] = True
+        popen = mock.MagicMock()
+        res_dup = ctl.start_auto_story(
+            client=fake,
+            process_lister=lambda: [{"pid": 888, "name": "python.exe", "cmdline": "python pc_auto_story.py"}],
+            popen_fn=popen,
+        )
+        self.assertFalse(res_dup["ok"])
+        self.assertIn("already running", res_dup["error"])
+        popen.assert_not_called()
+
+    def test_stop_never_targets_game_processes(self):
+        self.assertFalse(ctl._is_auto_story_cmdline(r"D:\Games\StarRail.exe pc_auto_story.py", "StarRail.exe"))
+        self.assertFalse(ctl._is_auto_story_cmdline(r"D:\Lumine2\Stelle.exe pc_auto_story.py", "Stelle.exe"))
+        self.assertFalse(ctl._is_auto_story_cmdline("python scripts/tools/story_ctl.py status", "python.exe"))
+        self.assertTrue(ctl._is_auto_story_cmdline(r"D:\hsr-agent\.venv\Scripts\python.exe scripts\tools\pc_auto_story.py", "python.exe"))
+
+        fake_cli = mock.MagicMock()
+        fake_cli.neutral.return_value = {"ok": True}
+        stopper = mock.MagicMock(return_value=True)
+        procs = [
+            {"pid": 555, "name": "StarRail.exe", "cmdline": "StarRail.exe pc_auto_story.py"},
+            {"pid": 666, "name": "python.exe", "cmdline": "python.exe scripts/tools/pc_auto_story.py"},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            res = ctl.stop_auto_story(
+                client=fake_cli,
+                pid_file=pathlib.Path(td) / "story_ctl.pid",
+                process_lister=lambda: procs,
+                stopper_fn=stopper,
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["stopped_pids"], [666])
+        stopper.assert_called_once_with(666, 5.0)
+        fake_cli.neutral.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()
