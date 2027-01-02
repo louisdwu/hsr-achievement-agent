@@ -46,7 +46,7 @@ HSR_BACKEND=pc_bridge python3 scripts/nav_ctrl.py click:960,540
 python3 scripts/tools/teleport.py --backend pc_bridge --anchor "奥帝购物中心"
 ```
 
-## 4. 一键启动器（Windows 子桌面双击推剧情）
+## 4. 一键启动器（Windows 子桌面双击推剧情，仅限本地 / 勿提上游 PR）
 
 双击仓库根目录的 **`Start-HSR-Agent-Story.cmd`**（调用 `scripts/Start-HSR-Agent-Story.ps1`）：
 

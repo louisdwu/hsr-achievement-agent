@@ -1,4 +1,5 @@
 # One-click launcher for hsr-agent auto-story on Windows child session.
+# LOCAL-ONLY: DO NOT include in upstream PRs.
 # 1. Ensures Lumine2-9070GRE's Stelle.exe / pc_bridge.py (127.0.0.1:27191) is up.
 # 2. Verifies pc_bridge reports input_enabled=true and prints the game resolution.
 # 3. Starts scripts/tools/pc_auto_story.py (A* minimap planning + pc_bridge RPC + audit_log).

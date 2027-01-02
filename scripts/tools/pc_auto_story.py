@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """PC child-session auto-story runner powered by `pc_bridge` + A* minimap planning.
 
+⚠️ 仅限本地使用，不允许提交上游 PR（local-only; DO NOT include in upstream PRs）。
+
 Reuses hsr-agent's native PC modules at ANY 16:9 resolution (1920x1080,
 2560x1440, 3840x2160) via `ui_coords.ref_to_client`:
   - `backends.pc_bridge`: session-bound WGC capture + Win32 RPC input + audit `note`
