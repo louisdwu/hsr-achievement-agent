@@ -235,7 +235,50 @@ class TestNavPCBridgeAndConfig(unittest.TestCase):
         self.assertEqual(px_per_deg, 14.3)
         result = nav_pc_bridge._turn_deg(client, -90.0, px_per_deg)
         self.assertEqual(result["dx"], -1287)
-        client.mouse_rel.assert_called_once_with(dx=-1287, post_ms=80)
+        self.assertEqual(result["segments"], 4)
+        # 1287px exceeds the calibrated linear zone -> split into <=360px flicks
+        self.assertEqual(
+            [call.kwargs["dx"] for call in client.mouse_rel.call_args_list],
+            [-360, -360, -360, -207],
+        )
+
+    def test_split_flick_dx_segments_and_edge_cases(self):
+        self.assertEqual(nav_pc_bridge.TURN_FLICK_MAX_PX, 360)
+        self.assertEqual(nav_pc_bridge._split_flick_dx(0), [])
+        self.assertEqual(nav_pc_bridge._split_flick_dx(100), [100])
+        self.assertEqual(nav_pc_bridge._split_flick_dx(360), [360])
+        self.assertEqual(nav_pc_bridge._split_flick_dx(361), [360, 1])
+        self.assertEqual(nav_pc_bridge._split_flick_dx(720), [360, 360])
+        self.assertEqual(nav_pc_bridge._split_flick_dx(500), [360, 140])
+        self.assertEqual(nav_pc_bridge._split_flick_dx(-500), [-360, -140])
+        self.assertEqual(nav_pc_bridge._split_flick_dx(1000, max_px=300), [300, 300, 300, 100])
+        # sign and total are preserved
+        for dx in (-1287, -1, 1, 858, 215):
+            segs = nav_pc_bridge._split_flick_dx(dx)
+            self.assertEqual(sum(segs), dx)
+            self.assertTrue(all(abs(s) <= nav_pc_bridge.TURN_FLICK_MAX_PX for s in segs))
+            self.assertTrue(all((s > 0) == (dx > 0) for s in segs))
+
+    def test_turn_deg_segmented_flick_sleeps_between_segments(self):
+        client = mock.MagicMock()
+        with mock.patch.object(nav_pc_bridge.time, "sleep") as sleep_mock:
+            result = nav_pc_bridge._turn_deg(client, 60.0, 14.3)  # dx=858 -> 360+360+138
+        self.assertEqual(result["dx"], 858)
+        self.assertEqual(result["segments"], 3)
+        self.assertEqual(
+            [call.kwargs["dx"] for call in client.mouse_rel.call_args_list],
+            [360, 360, 138],
+        )
+        self.assertEqual(sleep_mock.call_count, 2)
+        sleep_mock.assert_any_call(nav_pc_bridge.TURN_FLICK_GAP_S)
+
+    def test_turn_deg_small_dx_is_single_flick_without_extra_sleep(self):
+        client = mock.MagicMock()
+        with mock.patch.object(nav_pc_bridge.time, "sleep") as sleep_mock:
+            result = nav_pc_bridge._turn_deg(client, 15.0, 14.3)  # dx=215 (round(214.5)->214)
+        self.assertEqual(result["segments"], 1)
+        client.mouse_rel.assert_called_once_with(dx=result["dx"], post_ms=80)
+        sleep_mock.assert_not_called()
 
 
 if __name__ == "__main__":

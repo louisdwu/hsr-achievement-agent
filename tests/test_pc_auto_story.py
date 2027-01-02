@@ -342,8 +342,21 @@ class TestPCAutoStoryStopHandoff(unittest.TestCase):
         fake = mock.MagicMock()
         fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
         fake.status.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
-        fake.capture_pil_image.return_value = Image.new("RGB", (1920, 1080), color=(30, 50, 70))
+        # Static-but-readable minimap: mm motion reads 0px (stall, not capture freeze).
+        fake.capture_pil_image.return_value = self._stall_frame()
         return fake
+
+    @staticmethod
+    def _stall_frame() -> Image.Image:
+        import cv2
+
+        arr = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+        mx1, my1, mx2, my2 = pas.obs_mod._scaled_roi(Image.fromarray(arr), "minimap_box", (28, 42, 348, 362))
+        mm = np.full((my2 - my1, mx2 - mx1, 3), 50, dtype=np.uint8)
+        cv2.line(mm, (40, 20), (180, 240), (190, 190, 190), 8)
+        cv2.line(mm, (20, 120), (220, 80), (160, 160, 160), 6)
+        arr[my1:my2, mx1:mx2] = mm
+        return Image.fromarray(arr)
 
     def _assert_handoff(self, stop_file: pathlib.Path, *, expect_ok: bool, reason_prefix: str, expect_frame: bool = True):
         self.assertTrue(stop_file.exists(), f"missing stop file: {stop_file}")
@@ -862,7 +875,7 @@ class TestPCAutoStoryStallTurnAndMapGoto(unittest.TestCase):
             self.assertEqual(tp_mock.call_count, 1)
             self.assertLess(
                 fake_far.mock_calls.index(mock.call.key_hold("v", hold_ms=100, post_ms=600)),
-                fake_far.mock_calls.index(mock.call.teleport(backend="pc_bridge", pc_client=fake_far)),
+                fake_far.mock_calls.index(mock.call.teleport(backend="pc_bridge", pc_client=mock.ANY)),
             )
 
         fake_near = mock.MagicMock()
@@ -1005,6 +1018,238 @@ class TestPCAutoStoryStallSnapshots(unittest.TestCase):
                 names,
                 ["stall_step0001_exception.jpg", "stall_step0001_ui_stuck.jpg"],
             )
+
+
+class TestPCAutoStoryCaptureFreezeGuard(unittest.TestCase):
+    @staticmethod
+    def _world_info() -> dict:
+        return {
+            "state": "world",
+            "size": [1920, 1080],
+            "heading_deg": 0.0,
+            "heading_iou": 0.9,
+            "camera_deg": 0.0,
+            "camera_snr": 8.0,
+            "has_f": False,
+            "f_ratio": 0.0,
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+        }
+
+    @staticmethod
+    def _make_frozen_client() -> mock.MagicMock:
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        # Frozen capture: every capture returns the exact same frame.
+        fake.capture_pil_image.return_value = Image.new("RGB", (1920, 1080), color=(40, 40, 50))
+        return fake
+
+    def test_capture_freeze_recovery_check_thresholds(self):
+        cli = mock.MagicMock()
+        ref = Image.new("RGB", (64, 64), color=(10, 10, 10))
+        # Still frozen: new frame identical to ref -> delta 0 < STALL_DELTA_MIN
+        cli.capture_pil_image.return_value = ref
+        with mock.patch.object(pas.time, "sleep"):
+            frozen, delta = pas._capture_freeze_recovery_check(cli, ref)
+        self.assertTrue(frozen)
+        self.assertLess(delta, pas.STALL_DELTA_MIN)
+        cli.focus.assert_called_once()
+        cli.key_hold.assert_called_once_with("esc", hold_ms=100, post_ms=900)
+
+        # Recovered: new frame differs -> delta >= STALL_DELTA_MIN
+        cli2 = mock.MagicMock()
+        cli2.capture_pil_image.return_value = Image.new("RGB", (64, 64), color=(240, 240, 240))
+        with mock.patch.object(pas.time, "sleep"):
+            frozen2, delta2 = pas._capture_freeze_recovery_check(cli2, ref)
+        self.assertFalse(frozen2)
+        self.assertGreaterEqual(delta2, pas.STALL_DELTA_MIN)
+
+    def test_run_loop_stops_capture_frozen_without_teleport_or_back_turn(self):
+        fake = self._make_frozen_client()
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            args = types.SimpleNamespace(
+                max_steps=12,
+                max_minutes=1.0,
+                interval_s=0.0,
+                no_skip=False,
+                no_focus=True,
+                no_initial_map_goto=True,
+                dry_run=False,
+                stop_file=str(stop_file),
+            )
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=self._world_info()),
+                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                mock.patch.object(pas, "_minimap_motion_px", return_value=None),
+                mock.patch.object(pas.tp, "teleport_via_quest_goto", return_value={"ok": True}) as tp_mock,
+                mock.patch.object(pas.time, "sleep"),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(args, client=fake)
+            self.assertEqual(rc, 0)
+            data = json.loads(stop_file.read_text(encoding="utf-8"))
+            self.assertEqual(data["reason"], "capture-frozen")
+            self.assertFalse(data["ok"])
+            # Never teleported and never sent the 110deg back-turn ("s" hold_ms=800):
+            # freeze detection stops clean before stall recovery escalates.
+            tp_mock.assert_not_called()
+            back_turns = [c for c in fake.key_hold.call_args_list if c.args[0] == "s" and c.kwargs.get("hold_ms") == 800]
+            self.assertEqual(back_turns, [])
+            # Recovery attempted exactly once: focus + ESC.
+            fake.focus.assert_called_once()
+            esc_calls = [c for c in fake.key_hold.call_args_list if c.args[0] == "esc" and c.kwargs.get("hold_ms") == 100]
+            self.assertEqual(len(esc_calls), 1)
+            stop_notes = [c for c in fake.note.call_args_list if c.args and c.args[0] == "capture_frozen_stop"]
+            self.assertEqual(len(stop_notes), 1)
+            stalls = pathlib.Path(td) / "stalls"
+            self.assertTrue(list(stalls.glob("stall_step*_capture_frozen.jpg")))
+
+    def test_run_loop_teleport_failure_with_frozen_capture_stops_clean(self):
+        fake = self._make_frozen_client()
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            args = types.SimpleNamespace(
+                max_steps=12,
+                max_minutes=1.0,
+                interval_s=0.0,
+                no_skip=False,
+                no_focus=True,
+                no_initial_map_goto=True,
+                dry_run=False,
+                stop_file=str(stop_file),
+            )
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=self._world_info()),
+                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                # Minimap readable but terrain never moves (frozen frame).
+                mock.patch.object(pas, "_minimap_motion_px", return_value=(0.0, 0.9)),
+                mock.patch.object(pas.tp, "teleport_via_quest_goto", return_value={"ok": False, "reason": "MAP_FAIL"}) as tp_mock,
+                mock.patch.object(pas.time, "sleep"),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(args, client=fake)
+            self.assertEqual(rc, 0)
+            data = json.loads(stop_file.read_text(encoding="utf-8"))
+            self.assertEqual(data["reason"], "capture-frozen")
+            self.assertEqual(data["recoveries"], 1)
+            tp_mock.assert_called_once()
+            back_turns = [c for c in fake.key_hold.call_args_list if c.args[0] == "s" and c.kwargs.get("hold_ms") == 800]
+            self.assertEqual(back_turns, [])
+            stop_notes = [c for c in fake.note.call_args_list if c.args and c.args[0] == "capture_frozen_stop"]
+            self.assertEqual(len(stop_notes), 1)
+
+
+class TestPCAutoStoryTurnVerifyAndInputRetry(unittest.TestCase):
+    def test_verify_turn_overshoot_adapts_px_per_deg(self):
+        cli = mock.MagicMock()
+        cli.capture_pil_image.return_value = Image.new("RGB", (64, 64))
+
+        # Overshoot: commanded 20deg but camera moved 50deg (>1.8x) -> shrink, floor 10.0
+        with mock.patch.object(pas.obs_mod, "detect_minimap_camera", return_value=(50.0, 9.0)):
+            ppd, note = pas._verify_turn_overshoot(cli, 20.0, 0.0, 14.3)
+        self.assertEqual(ppd, pas.TURN_VERIFY_PPD_FLOOR)
+        self.assertIn("ppd=14.30->10.00", note)
+        self.assertIn("act=50.0", note)
+
+        # Reverse direction (camera wrapped to 330deg, i.e. -30) -> shrink to the floor
+        with mock.patch.object(pas.obs_mod, "detect_minimap_camera", return_value=(330.0, 9.0)):
+            ppd2, note2 = pas._verify_turn_overshoot(cli, 20.0, 0.0, 14.3)
+        self.assertEqual(ppd2, pas.TURN_VERIFY_PPD_FLOOR)
+        self.assertIn("act=-30.0", note2)
+
+        # Within ratio -> unchanged, empty note
+        with mock.patch.object(pas.obs_mod, "detect_minimap_camera", return_value=(20.0, 9.0)):
+            ppd3, note3 = pas._verify_turn_overshoot(cli, 20.0, 0.0, 14.3)
+        self.assertEqual(ppd3, 14.3)
+        self.assertEqual(note3, "")
+
+        # Unreadable camera (low SNR/IoU) -> skip verification, never block
+        with mock.patch.object(pas.obs_mod, "detect_minimap_camera", return_value=(-1.0, 0.0)):
+            ppd4, note4 = pas._verify_turn_overshoot(cli, 20.0, 0.0, 14.3)
+        self.assertEqual(ppd4, 14.3)
+        self.assertEqual(note4, "")
+
+        # Capture raises -> skip verification
+        cli.capture_pil_image.side_effect = RuntimeError("bridge down")
+        ppd5, note5 = pas._verify_turn_overshoot(cli, 20.0, 0.0, 14.3)
+        self.assertEqual(ppd5, 14.3)
+        self.assertEqual(note5, "")
+
+    def test_input_retry_client_retries_once_after_neutral(self):
+        inner = mock.MagicMock()
+        inner.key_hold.side_effect = [
+            pas.pcb.PCBridgeError("requested input is already held by user"),
+            None,
+        ]
+        proxy = pas._InputRetryClient(inner)
+        self.assertIsNone(proxy.key_hold("w", hold_ms=100))
+        self.assertEqual(inner.key_hold.call_count, 2)
+        inner.neutral.assert_called_once()
+
+    def test_input_retry_client_propagates_other_errors(self):
+        inner = mock.MagicMock()
+        inner.click_at.side_effect = pas.pcb.PCBridgeError("bridge exploded")
+        proxy = pas._InputRetryClient(inner)
+        with self.assertRaisesRegex(pas.pcb.PCBridgeError, "bridge exploded"):
+            proxy.click_at(10, 20)
+        self.assertEqual(inner.click_at.call_count, 1)
+        inner.neutral.assert_not_called()
+
+    def test_input_retry_client_non_retryable_methods_pass_through(self):
+        inner = mock.MagicMock()
+        inner.status.return_value = {"ok": True}
+        proxy = pas._InputRetryClient(inner)
+        self.assertEqual(proxy.status(), {"ok": True})
+        self.assertEqual(proxy.some_attribute, inner.some_attribute)
+
+    def test_run_loop_inputs_use_retry_wrapper(self):
+        # A held-input error on the first press_f is neutral-ed and retried in-loop.
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        frame = Image.new("RGB", (1920, 1080), color=(40, 40, 50))
+        fake.capture_pil_image.return_value = frame
+        world_f_info = {
+            "state": "world",
+            "size": [1920, 1080],
+            "heading_deg": 0.0,
+            "heading_iou": 0.9,
+            "camera_deg": 0.0,
+            "camera_snr": 8.0,
+            "has_f": True,
+            "f_ratio": 0.9,
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+        }
+        fake.key_hold.side_effect = [
+            pas.pcb.PCBridgeError("requested input is already held by user"),
+            None,
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            args = types.SimpleNamespace(
+                max_steps=1,
+                max_minutes=1.0,
+                interval_s=0.0,
+                no_skip=False,
+                no_focus=True,
+                no_initial_map_goto=True,
+                dry_run=False,
+                stop_file=str(pathlib.Path(td) / "last_stop.json"),
+            )
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=world_f_info),
+                mock.patch.object(pas.obs_mod, "ocr_f_prompt_text", return_value="调查"),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(args, client=fake)
+            self.assertEqual(rc, 0)
+            self.assertEqual(fake.key_hold.call_count, 2)
+            fake.neutral.assert_called()  # once from the retry path (+ once in finally)
 
 
 if __name__ == "__main__":

@@ -93,6 +93,17 @@ TURN_DEADBAND_DEG = 16.0
 TURN_GAIN = 0.38
 TURN_MAX_DEG = 60.0
 INITIAL_MAP_GOTO_DIST_PX = 60.0
+# Capture-freeze guard (2027-01-02 stall incident): with client-bitblt returning a
+# frozen frame (settings menu / console window covering the game), the world branch
+# kept re-steering toward a stale heading and peeling endlessly. After a real turn
+# the frame MUST change; N consecutive delta~0 + mm-unreadable steps despite turns
+# => the capture pipeline is frozen: attempt one focus+ESC recovery, else stop clean.
+CAPTURE_FREEZE_STREAK_LIMIT = 4
+# Post-turn verification: re-read camera_deg after each commanded turn and shrink
+# px_per_deg (floor TURN_VERIFY_PPD_FLOOR) when the actual turn overshot the
+# commanded step by >TURN_VERIFY_OVERSHOOT_RATIO or went the wrong way.
+TURN_VERIFY_OVERSHOOT_RATIO = 1.8
+TURN_VERIFY_PPD_FLOOR = 10.0
 
 # Pure-geometric 34x26 Sobel template for HSR dialogue hollow `▷|` icon (1080p space).
 _SKIP_TEMPLATE_CACHE: np.ndarray | None = None
@@ -322,6 +333,87 @@ def _compute_damped_turn(
     return float(step), scale
 
 
+def _verify_turn_overshoot(
+    cli: Any,
+    expected_deg: float,
+    prev_camera_deg: float,
+    px_per_deg: float,
+) -> tuple[float, str]:
+    """Re-capture once after a commanded turn and adapt px_per_deg on overshoot/reverse.
+
+    Returns (px_per_deg, note). Skips (inputs unchanged, empty note) whenever the
+    post-turn camera angle cannot be read (low SNR/IoU) — verification must never
+    block the flow.
+    """
+    try:
+        verify_im = cli.capture_pil_image()
+        cam, snr = obs_mod.detect_minimap_camera(verify_im)
+    except Exception:
+        return px_per_deg, ""
+    if cam < 0 or snr < 4.0 or prev_camera_deg < 0 or abs(expected_deg) < 1e-3:
+        return px_per_deg, ""
+    actual = ((cam - prev_camera_deg + 540.0) % 360.0) - 180.0
+    overshot = abs(actual) > TURN_VERIFY_OVERSHOOT_RATIO * abs(expected_deg)
+    reversed_dir = actual * expected_deg < 0.0 and abs(actual) > 5.0
+    if not (overshot or reversed_dir):
+        return px_per_deg, ""
+    factor = max(0.5, min(1.0, abs(expected_deg) / max(abs(actual), 1e-3)))
+    adapted = max(TURN_VERIFY_PPD_FLOOR, float(px_per_deg) * factor)
+    if adapted == px_per_deg:
+        return px_per_deg, ""
+    return adapted, f" ppd={px_per_deg:.2f}->{adapted:.2f}(act={actual:.1f})"
+
+
+def _capture_freeze_recovery_check(cli: Any, ref_im: Image.Image | None) -> tuple[bool, float]:
+    """One focus + ESC capture-unfreeze attempt.
+
+    Refocuses the game, taps ESC (dismiss a covering menu), waits ~1s, then
+    recaptures and compares against ref_im. Returns (still_frozen, delta); a delta
+    below STALL_DELTA_MIN means the capture pipeline is still frozen.
+    """
+    try:
+        cli.focus()
+    except Exception:
+        pass
+    try:
+        cli.key_hold("esc", hold_ms=100, post_ms=900)
+    except Exception:
+        pass
+    time.sleep(1.0)
+    new_im = cli.capture_pil_image()
+    delta = _frame_delta(ref_im, new_im)
+    return delta < STALL_DELTA_MIN, delta
+
+
+class _InputRetryClient:
+    """PCBridgeClient wrapper: on `requested input is already held by user`, release
+    keys via neutral() and retry the same input action once before propagating."""
+
+    _RETRYABLE = frozenset({"key_hold", "click_at", "mouse_rel", "drag", "scroll_at"})
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._inner, name)
+        if name not in _InputRetryClient._RETRYABLE or not callable(attr):
+            return attr
+
+        def _call(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return attr(*args, **kwargs)
+            except pcb.PCBridgeError as exc:
+                if "already held" not in str(exc).lower():
+                    raise
+                try:
+                    self._inner.neutral()
+                except Exception:
+                    pass
+                return attr(*args, **kwargs)
+
+        return _call
+
+
 def _emit(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, ensure_ascii=False), flush=True)
 
@@ -543,6 +635,7 @@ def write_stop_handoff(
 
 def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
     cli = client or pcb.PCBridgeClient(caller="hsr-agent/pc_auto_story")
+    cli = _InputRetryClient(cli)
     px_per_deg = nav_pc_bridge.load_px_per_deg()
     deadline = time.monotonic() + max(0.1, float(args.max_minutes)) * 60.0
     stop_file = _resolve_stop_file(args)
@@ -558,6 +651,8 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
     prev_im: Image.Image | None = None
     stall_anchor_im: Image.Image | None = None
     unmoved_blind_streak = 0
+    freeze_streak = 0
+    freeze_turn_seen = False
     peel_attempted_for_anchor = False
     peel_dir = 1.0
     turn_scale = 1.0
@@ -651,6 +746,8 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                 stall_anchor_im = None
                 unmoved_blind_streak = 0
                 peel_attempted_for_anchor = False
+                freeze_streak = 0
+                freeze_turn_seen = False
                 prev_turn_err = None
                 prev_desired_hdg = None
 
@@ -771,6 +868,8 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                     unmoved_blind_streak = 0
                     stall_anchor_im = None
                     peel_attempted_for_anchor = False
+                    freeze_streak = 0
+                    freeze_turn_seen = False
                     cli.note(action_taken, state=state, reason="interact prompt detected")
                 else:
                     if not navigation_started:
@@ -812,6 +911,8 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                         stall_streak = 0
                         unmoved_blind_streak = 0
                         peel_attempted_for_anchor = False
+                        freeze_streak = 0
+                        freeze_turn_seen = False
                         prev_turn_err = None
                         prev_desired_hdg = None
                         continue
@@ -824,8 +925,12 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                         stall_anchor_im = im
                         if delta < STALL_DELTA_MIN and prev_im is not None:
                             stall_streak += 1
+                            freeze_streak += 1
                             _snap("stall")
                             mm_note = f"mm=none,delta={delta:.2f}"
+                        else:
+                            freeze_streak = 0
+                            freeze_turn_seen = False
                     elif last_action and last_action.startswith("unstuck_peel("):
                         stall_anchor_im = im
                         unmoved_blind_streak = 0
@@ -835,6 +940,12 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                         if mm is not None:
                             moved_px, mm_resp = mm
                             unmoved_blind_streak = 0
+                            freeze_streak = 0
+                            # mm readable but terrain frozen in place still counts as
+                            # "turned without the world changing" for the teleport-fail
+                            # guard below; only real motion or a changed frame clears it.
+                            if moved_px >= MINIMAP_MOVE_RESET_PX or delta >= STALL_DELTA_MIN:
+                                freeze_turn_seen = False
                             if moved_px >= MINIMAP_MOVE_RESET_PX:
                                 stall_anchor_im = im
                                 stall_streak = 0
@@ -848,7 +959,38 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                             if delta < STALL_DELTA_MIN or unmoved_blind_streak >= MINIMAP_BLIND_LIMIT:
                                 stall_streak += 1
                                 _snap("stall")
+                            if delta < STALL_DELTA_MIN:
+                                freeze_streak += 1
+                            else:
+                                freeze_streak = 0
+                                freeze_turn_seen = False
                             mm_note = f"mm=none({unmoved_blind_streak}),delta={delta:.2f}"
+
+                    if freeze_streak >= CAPTURE_FREEZE_STREAK_LIMIT and freeze_turn_seen:
+                        freeze_streak = 0
+                        freeze_turn_seen = False
+                        cli.note(
+                            "capture_freeze_detected",
+                            state=state,
+                            reason=f"{mm_note} attempting focus+esc recovery",
+                        )
+                        still_frozen, rec_delta = _capture_freeze_recovery_check(cli, im)
+                        if still_frozen:
+                            stop_reason = "capture-frozen"
+                            _snap("capture_frozen")
+                            cli.note(
+                                "capture_frozen_stop",
+                                state=state,
+                                reason=f"recovery delta={rec_delta:.2f} capture frozen; clean stop",
+                            )
+                            break
+                        cli.note(
+                            "capture_freeze_recovered",
+                            state=state,
+                            reason=f"recovery delta={rec_delta:.2f}",
+                        )
+                        prev_im = None
+                        continue
 
                     if stall_streak >= MAX_STALL_STREAK:
                         if recoveries >= MAX_RECOVERIES:
@@ -866,6 +1008,26 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                         if rec.get("ok"):
                             action_taken = "teleport_quest_goto_ok"
                         else:
+                            if freeze_turn_seen:
+                                # Turns kept yielding identical frames: capture is
+                                # frozen. Never peel blind; try one recovery, else stop.
+                                still_frozen, rec_delta = _capture_freeze_recovery_check(cli, im)
+                                freeze_streak = 0
+                                freeze_turn_seen = False
+                                if still_frozen:
+                                    stop_reason = "capture-frozen"
+                                    _snap("capture_frozen")
+                                    cli.note(
+                                        "capture_frozen_stop",
+                                        state=state,
+                                        reason=f"post-teleport delta={rec_delta:.2f} capture frozen; clean stop",
+                                    )
+                                    break
+                                cli.note(
+                                    "capture_freeze_recovered",
+                                    state=state,
+                                    reason=f"post-teleport delta={rec_delta:.2f}",
+                                )
                             try:
                                 post_st = classify_pc_state(cli.capture_pil_image())["state"]
                                 if post_st != "world":
@@ -874,6 +1036,7 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                                 pass
                             cli.key_hold("s", hold_ms=800, post_ms=150)
                             nav_pc_bridge._turn_deg(cli, 110.0 * peel_dir, px_per_deg)
+                            freeze_turn_seen = True
                             peel_dir = -peel_dir
                             action_taken = f"unstuck_back_turn({rec.get('reason')})"
                         last_action = action_taken
@@ -883,6 +1046,7 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                         _snap(f"peel_{'R' if peel_dir > 0 else 'L'}")
                         cli.key_hold("s", hold_ms=700, post_ms=150)
                         nav_pc_bridge._turn_deg(cli, 90.0 * peel_dir, px_per_deg)
+                        freeze_turn_seen = True
                         cli.key_hold("w+shift", hold_ms=900, post_ms=150)
                         action_taken = f"unstuck_peel(dir={'R' if peel_dir > 0 else 'L'})"
                         peel_dir = -peel_dir
@@ -914,9 +1078,15 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                                 )
                                 prev_turn_err = err
                                 prev_desired_hdg = desired_hdg
+                                adapt_note = ""
                                 if step_turn != 0.0:
                                     nav_pc_bridge._turn_deg(cli, step_turn, px_per_deg)
-                                turn_note = f" err={err:.1f} turn={step_turn:.1f} ts={turn_scale:.2f}"
+                                    freeze_turn_seen = True
+                                    if info["camera_deg"] >= 0 and info["camera_snr"] >= 4.0:
+                                        px_per_deg, adapt_note = _verify_turn_overshoot(
+                                            cli, step_turn, info["camera_deg"], px_per_deg
+                                        )
+                                turn_note = f" err={err:.1f} turn={step_turn:.1f} ts={turn_scale:.2f}{adapt_note}"
                         cli.key_hold("w+shift", hold_ms=800, post_ms=150)
                         action_taken = f"nav_sprint({plan_note})"
                         last_action = action_taken

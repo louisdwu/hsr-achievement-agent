@@ -22,6 +22,10 @@ from backends import pc_bridge as pcb  # noqa: E402
 
 CAL_PATH = os.path.join(SCRIPT_DIR, "calibration.json")
 DEFAULT_PX_PER_DEG = 10.0
+# Single-flick linear zone (scripts/calibration.json): dx=360 -> ~24.1deg but dx=720
+# already yields ~52.5deg, so flicks beyond ~360px overshoot (mouse acceleration).
+TURN_FLICK_MAX_PX = 360
+TURN_FLICK_GAP_S = 0.06
 
 
 class PCBridgeNavError(RuntimeError):
@@ -78,11 +82,33 @@ def _read_angle(client: pcb.PCBridgeClient, im=None) -> tuple[float, float, str]
     return -1.0, iou, "none"
 
 
+def _split_flick_dx(dx: int, max_px: int = TURN_FLICK_MAX_PX) -> list[int]:
+    """Split a large flick dx into <=max_px segments, preserving sign and total.
+
+    Mouse acceleration makes single flicks beyond the calibrated linear zone
+    (~360px) overshoot, so large turns are sent as several smaller relative moves.
+    """
+    dx = int(dx)
+    if dx == 0:
+        return []
+    sign = 1 if dx > 0 else -1
+    total = abs(dx)
+    if total <= max_px:
+        return [dx]
+    segments = [sign * max_px] * (total // max_px)
+    if total % max_px:
+        segments.append(sign * (total % max_px))
+    return segments
+
+
 def _turn_deg(client: pcb.PCBridgeClient, deg: float, px_per_deg: float) -> dict[str, Any]:
     dx = int(round(float(deg) * float(px_per_deg)))
-    if dx != 0:
-        client.mouse_rel(dx=dx, post_ms=80)
-    return {"deg": round(float(deg), 1), "dx": dx, "px_per_deg": px_per_deg}
+    segments = _split_flick_dx(dx)
+    for idx, seg_dx in enumerate(segments):
+        if idx:
+            time.sleep(TURN_FLICK_GAP_S)
+        client.mouse_rel(dx=seg_dx, post_ms=80)
+    return {"deg": round(float(deg), 1), "dx": dx, "px_per_deg": px_per_deg, "segments": len(segments)}
 
 
 def _turn_to_heading(
