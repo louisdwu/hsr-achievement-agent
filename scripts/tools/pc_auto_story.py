@@ -61,6 +61,13 @@ import ui_coords  # noqa: E402
 from backends import nav_pc_bridge, pc_bridge as pcb  # noqa: E402
 import minimap_planner as mp  # noqa: E402
 import teleport as tp  # noqa: E402
+from nav import (
+    MinimapFrame as _NavMinimapFrame,
+    NavGoal as _NavGoal,
+    PCBridgeNavAdapter as _PCBridgeNavAdapter,
+    markers as _nav_markers,
+    planner as _nav_planner,
+)  # noqa: E402
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -429,49 +436,12 @@ class NavMemory:
 
 def _max_run_lengths(mask: np.ndarray) -> tuple[int, int, int]:
     """Return `(max_h_run, max_v_run, best_right_v_run)` on a boolean 2D patch."""
-    if mask.size == 0 or not np.any(mask):
-        return 0, 0, 0
-    h, w = mask.shape
-    max_h = 0
-    for y in range(h):
-        run = 0
-        for x in range(w):
-            if mask[y, x]:
-                run += 1
-                if run > max_h:
-                    max_h = run
-            else:
-                run = 0
-    max_v = 0
-    right_v = 0
-    right_start = max(0, w - max(4, w // 3))
-    for x in range(w):
-        run = 0
-        col_max = 0
-        for y in range(h):
-            if mask[y, x]:
-                run += 1
-                if run > col_max:
-                    col_max = run
-            else:
-                run = 0
-        if col_max > max_v:
-            max_v = col_max
-        if x >= right_start and col_max > right_v:
-            right_v = col_max
-    return max_h, max_v, right_v
+    return _nav_markers.max_run_lengths(mask)
 
 
 def _has_portal_badge_pattern(white_patch: np.ndarray) -> bool:
     """Conservatively detect a white `→|` exit badge (horizontal arrow + right vertical bar)."""
-    if white_patch.size == 0:
-        return False
-    total_w = int(white_patch.sum())
-    if total_w < 16:
-        return False
-    max_h, max_v, right_v = _max_run_lengths(white_patch)
-    # Must contain both a clear horizontal arrow shaft (>=5px) and a right-side vertical bar (>=4px).
-    return max_h >= 5 and max(max_v, right_v) >= 4 and right_v >= 4
+    return _nav_markers.has_portal_badge_pattern(white_patch)
 
 
 def _detect_portal_badge_around(
@@ -482,71 +452,16 @@ def _detect_portal_badge_around(
     half_h: int,
 ) -> bool:
     """Check bright white `→|` badge adjacent to a golden quest diamond (right / below-right)."""
-    ih, iw = hsv.shape[:2]
-    white = (hsv[:, :, 2] >= 200) & (hsv[:, :, 1] <= 65)
-    x1 = max(0, cx - max(8, half_w + 2))
-    x2 = min(iw, cx + max(12, half_w + 6))
-    y1 = max(0, cy - max(2, half_h // 2))
-    y2 = min(ih, cy + max(12, half_h + 7))
-    if x2 <= x1 or y2 <= y1:
-        return False
-    return _has_portal_badge_pattern(white[y1:y2, x1:x2])
+    return _nav_markers.detect_portal_badge_around(hsv, cx, cy, half_w, half_h)
 
 
-def detect_minimap_quest_marker(im: Image.Image) -> dict[str, Any] | None:
+def detect_minimap_quest_marker(im: Image.Image | _NavMinimapFrame) -> dict[str, Any] | None:
     """Detect the golden quest diamond on the minimap with structured navigation semantics.
 
-    Returns dict in normalized 200x200 minimap space:
-      - `xy`: `(cx, cy)` int tuple
-      - `dist_px`: Euclidean distance from `mp.MM_CENTER`
-      - `is_rim_clamped`: True when pinned near the outer minimap ring (`dist_px >= 66.0`)
-      - `elevation`: `"same" | "up" | "down"`
-      - `has_portal_badge`: True when a crisp white `→|` exit badge sits beside the diamond
-      - `area`: contour area (float)
+    Delegates to the shared pure-CPU `scripts/nav/markers.py` implementation while
+    preserving the Phase 0 dict contract and accepting either `Image.Image` or `MinimapFrame`.
     """
-    mm_rgb = mp.crop_minimap_rgb(im)
-    hsv = cv2.cvtColor(mm_rgb, cv2.COLOR_RGB2HSV)
-    mask = cv2.inRange(hsv, np.array([15, 130, 170]), np.array([32, 255, 255]))
-    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    best = None
-    for cnt in cnts:
-        area = float(cv2.contourArea(cnt))
-        if not (12.0 <= area <= 450.0):
-            continue
-        m = cv2.moments(cnt)
-        if m["m00"] <= 0:
-            continue
-        cx = m["m10"] / m["m00"]
-        cy = m["m01"] / m["m00"]
-        dist = math.hypot(cx - mp.MM_CENTER[0], cy - mp.MM_CENTER[1])
-        if dist < 10.0 or dist > 95.0:
-            continue
-        _, _, bw, bh = cv2.boundingRect(cnt)
-        if best is None or area > best[0]:
-            best = (area, cx, cy, dist, bw, bh)
-    if best is None:
-        return None
-    area, cx, cy, dist, bw, bh = best
-    cx_i, cy_i = int(round(cx)), int(round(cy))
-    half_w = max(4, bw // 2)
-    half_h = max(4, bh // 2)
-    has_portal_badge = _detect_portal_badge_around(hsv, cx_i, cy_i, half_w, half_h)
-    elev_raw = mp._classify_icon_elevation(mm_rgb, cx_i, cy_i, half_h)
-    if elev_raw == "above":
-        elevation = "up"
-    elif elev_raw == "below" and not has_portal_badge:
-        # Portal badge (`→|`) sits below-right of the diamond and must not be confused with `▼`.
-        elevation = "down"
-    else:
-        elevation = "same"
-    return {
-        "xy": (cx_i, cy_i),
-        "dist_px": round(dist, 2),
-        "is_rim_clamped": bool(dist >= QUEST_RIM_CLAMP_DIST_PX),
-        "elevation": elevation,
-        "has_portal_badge": bool(has_portal_badge),
-        "area": round(area, 1),
-    }
+    return _nav_markers.detect_minimap_quest_marker(im)
 
 
 def detect_minimap_gold_target(im: Image.Image) -> tuple[int, int] | None:
@@ -556,80 +471,14 @@ def detect_minimap_gold_target(im: Image.Image) -> tuple[int, int] | None:
 
 
 def detect_minimap_portal_icons(
-    im: Image.Image,
+    im: Image.Image | _NavMinimapFrame,
     walkable: np.ndarray,
 ) -> list[dict[str, Any]]:
     """Detect standalone white `→|` entrance/portal icons near the walkable minimap region.
 
-    Excludes the centered player arrow (`r <= 15`) and outer minimap bezel (`r >= MM_INNER_RADIUS - 1`),
-    and requires conservative horizontal-arrow + right-vertical-bar geometry with dark contrast
-    so plain white wall borders are rejected.
+    Delegates to the shared pure-CPU `scripts/nav/markers.py` implementation.
     """
-    mm_rgb = mp.crop_minimap_rgb(im)
-    hsv = cv2.cvtColor(mm_rgb, cv2.COLOR_RGB2HSV)
-    gray = cv2.cvtColor(mm_rgb, cv2.COLOR_RGB2GRAY)
-    h, w = hsv.shape[:2]
-    yy, xx = np.mgrid[:h, :w]
-    rr = np.hypot(xx - mp.MM_CENTER[0], yy - mp.MM_CENTER[1])
-    white = (
-        (rr >= 16.0)
-        & (rr <= float(mp.MM_INNER_RADIUS - 1))
-        & (hsv[:, :, 2] >= 210)
-        & (hsv[:, :, 1] <= 50)
-    )
-    if not np.any(white):
-        return []
-    # Bridge tiny 1-4px gap between the arrow `→` and vertical bar `|` (seen in real 200x200 crops).
-    joined = cv2.dilate(white.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 1)))
-    num_l, _, stats, centroids = cv2.connectedComponentsWithStats(joined, connectivity=8)
-    near_walkable = (
-        cv2.dilate(walkable.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))) > 0
-        if walkable is not None and walkable.size > 0 and np.any(walkable)
-        else np.zeros((h, w), dtype=bool)
-    )
-    icons: list[dict[str, Any]] = []
-    for lbl in range(1, num_l):
-        x = int(stats[lbl, cv2.CC_STAT_LEFT])
-        y = int(stats[lbl, cv2.CC_STAT_TOP])
-        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
-        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
-        if not (7 <= bw <= 22 and 6 <= bh <= 18):
-            continue
-        raw_patch = white[y : y + bh, x : x + bw]
-        w_area = int(raw_patch.sum())
-        if not (14 <= w_area <= 140):
-            continue
-        # Reject solid wall strips: fill ratio of `→|` stays moderate.
-        fill = w_area / float(max(1, bw * bh))
-        if fill > 0.65:
-            continue
-        max_h, _, right_v = _max_run_lengths(raw_patch)
-        if not (max_h >= 4 and right_v >= 4):
-            continue
-        cx = int(round(centroids[lbl][0]))
-        cy = int(round(centroids[lbl][1]))
-        if not (0 <= cx < w and 0 <= cy < h):
-            continue
-        if near_walkable.any() and not bool(near_walkable[cy, cx]):
-            continue
-        # Require dark contrast around the icon to reject bright exterior scenery.
-        x1, x2 = max(0, x - 2), min(w, x + bw + 2)
-        y1, y2 = max(0, y - 2), min(h, y + bh + 2)
-        dark_px = int((gray[y1:y2, x1:x2] < 95).sum())
-        if dark_px < 10:
-            continue
-        dist_px = float(math.hypot(cx - mp.MM_CENTER[0], cy - mp.MM_CENTER[1]))
-        conf = round(min(1.0, 0.45 + 0.04 * min(max_h, 8) + 0.04 * min(right_v, 8)), 3)
-        icons.append(
-            {
-                "xy": (cx, cy),
-                "dist_px": round(dist_px, 1),
-                "area": w_area,
-                "confidence": conf,
-            }
-        )
-    icons.sort(key=lambda it: (-it["confidence"], it["dist_px"]))
-    return icons
+    return _nav_markers.detect_minimap_portal_icons(im, walkable)
 
 
 def _bfs_geodesic(
@@ -787,7 +636,7 @@ def pick_frontier_heading(
 
 
 def plan_world_heading(
-    im: Image.Image,
+    im: Image.Image | _NavMinimapFrame,
     *,
     marker: dict[str, Any] | None = None,
     seg_info: dict[str, Any] | None = None,
@@ -795,23 +644,25 @@ def plan_world_heading(
     nav_mem: NavMemory | None = None,
     snap_radius: int = PLAN_SNAP_RADIUS,
     heading_deg: float | None = None,
+    frame: _NavMinimapFrame | None = None,
 ) -> dict[str, Any]:
     """Unified heading planner for live `pc_auto_story` and offline `nav_eval.py`.
 
-    Tries A* centerline planning first. When A* has no path (or when a rim-clamped
-    marker snaps into a recently blocked heading), switches to geodesic BFS frontier
-    exploration (`mode="frontier"`). Never emits blind straight-line `atan2` fallback.
+    Delegates planning to `scripts/nav/planner.py` (fast flat-index A* + LoS
+    pulling + Pure Pursuit + geodesic BFS frontier). Never emits blind `atan2`.
     """
+    mm_frame = frame if frame is not None else (
+        im if isinstance(im, _NavMinimapFrame) else _NavMinimapFrame.from_pil(im, heading_deg=heading_deg, detect_heading=False)
+    )
     if seg_info is None:
-        if heading_deg is None:
+        if heading_deg is None and not isinstance(im, _NavMinimapFrame):
             heading_deg, _ = obs_mod.detect_minimap_heading(im)
-        mm_rgb = mp.crop_minimap_rgb(im)
-        seg_info = mp.extract_walkable_mask(mm_rgb, heading_deg=heading_deg)
+        seg_info = mp.extract_walkable_mask(mm_frame.mm_rgb, heading_deg=heading_deg if heading_deg is not None else mm_frame.heading_deg)
     if not seg_info.get("has_geometry", False):
         return {"mode": "no_geometry", "heading_deg": None, "astar_ok": False, "blind_fallback": False}
 
     if marker is None:
-        marker = detect_minimap_quest_marker(im)
+        marker = detect_minimap_quest_marker(mm_frame)
     if marker is None:
         return {"mode": "no_target", "heading_deg": None, "astar_ok": False, "blind_fallback": False}
 
@@ -826,56 +677,29 @@ def plan_world_heading(
         eff_walk = walkable
         eff_dist = dist_map
 
-    tx, ty = int(marker["xy"][0]), int(marker["xy"][1])
-    snapped = mp.snap_to_walkable((tx, ty), eff_walk, eff_dist, max_radius=snap_radius)
-    segs: list[dict[str, Any]] = []
-    if snapped is not None:
-        path = mp.astar_centerline(eff_walk, eff_dist, seed_xy, snapped)
-        if path:
-            wps = mp.simplify_rdp(path, eps=3.2)
-            segs = mp.waypoints_to_nav_segments(wps)
-
-    if segs:
-        first_hdg = float(segs[0]["heading_deg"])
-        blocked_pen = nav_mem.heading_penalty(first_hdg) if nav_mem is not None else 0.0
-        # If marker is rim-clamped and A* keeps pointing into a blocked stub, explore frontier.
-        if not (marker.get("is_rim_clamped") and blocked_pen > 0.3):
-            return {
-                "mode": "astar",
-                "heading_deg": round(first_hdg, 1),
-                "astar_ok": True,
-                "blind_fallback": False,
-                "segments": segs,
-            }
-
     if portals is None and marker.get("has_portal_badge"):
         try:
-            portals = detect_minimap_portal_icons(im, eff_walk)
+            portals = detect_minimap_portal_icons(mm_frame, eff_walk)
         except Exception:
             portals = []
 
-    frontier = pick_frontier_heading(
-        eff_walk,
-        eff_dist,
-        seed_xy,
-        (tx, ty),
-        nav_mem=nav_mem,
-        portal_icons=portals,
+    goal = _NavGoal(
+        kind="point",
+        target_xy=(float(marker["xy"][0]), float(marker["xy"][1])),
         has_portal_badge=bool(marker.get("has_portal_badge")),
+        is_rim_clamped=bool(marker.get("is_rim_clamped")),
     )
-    if frontier is not None:
-        return {
-            "mode": "frontier",
-            "heading_deg": frontier["heading_deg"],
-            "astar_ok": False,
-            "blind_fallback": False,
-            "frontier_score": frontier["score"],
-            "geo_dist": frontier["geo_dist"],
-            "target_xy": frontier["target_xy"],
-            "lookahead_xy": frontier["lookahead_xy"],
-        }
-
-    return {"mode": "blocked_no_frontier", "heading_deg": None, "astar_ok": False, "blind_fallback": False}
+    cfg = _nav_planner.PlannerConfig(snap_radius=int(snap_radius))
+    plan = _nav_planner.plan_local_path(
+        eff_walk,
+        goal,
+        dist_map=eff_dist,
+        seed_xy=(int(seed_xy[0]), int(seed_xy[1])),
+        blocked_penalty_fn=(nav_mem.heading_penalty if nav_mem is not None else None),
+        portal_icons=portals,
+        config=cfg,
+    )
+    return plan.to_dict()
 
 
 def _get_quest_diamond_template() -> tuple[np.ndarray, np.ndarray]:
@@ -1314,29 +1138,9 @@ def _get_minimap_ring_mask_and_window() -> tuple[np.ndarray, np.ndarray]:
 def _minimap_motion_vec(im_a: Image.Image | None, im_b: Image.Image | None) -> tuple[float, float, float] | None:
     """Estimate player minimap displacement `(dx, dy, response)` in 160x160 minimap px.
 
-    Masks out both the fixed outer circular bezel and the centered player arrow so
-    terrain translation is measured cleanly even when the full-frame delta is high
-    from camera rotation. Returns `None` if unreadable.
+    Delegates to `scripts/nav/markers.py` ring-masked phase correlation.
     """
-    if im_a is None or im_b is None:
-        return None
-    try:
-        mask, win = _get_minimap_ring_mask_and_window()
-        crops = []
-        for im in (im_a, im_b):
-            mx1, my1, mx2, my2 = obs_mod._scaled_roi(im, "minimap_box", (28, 42, 348, 362))
-            g = np.array(
-                im.crop((mx1, my1, mx2, my2)).resize((160, 160), Image.BILINEAR).convert("L"),
-                dtype=np.float32,
-            )
-            hp = g - cv2.GaussianBlur(g, (0, 0), 5.0)
-            crops.append(hp * mask * win)
-        (dx, dy), response = cv2.phaseCorrelate(crops[0], crops[1])
-        if not math.isfinite(response) or response < MINIMAP_CORR_MIN:
-            return None
-        return float(dx), float(dy), float(response)
-    except Exception:
-        return None
+    return _nav_markers.estimate_minimap_motion(im_a, im_b, corr_min=MINIMAP_CORR_MIN)
 
 
 def _minimap_motion_px(im_a: Image.Image | None, im_b: Image.Image | None) -> tuple[float, float] | None:

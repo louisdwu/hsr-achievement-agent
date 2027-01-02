@@ -61,6 +61,7 @@ import config_loader  # noqa: E402
 import nav_ctrl  # noqa: E402
 import observe as obs_mod  # noqa: E402
 import minimap_planner as mp  # noqa: E402
+from nav import LocalCostmap, NavGoal, plan_local_path  # noqa: E402
 from win_capture import FastScreenGrabber  # noqa: E402
 
 try:
@@ -349,6 +350,8 @@ def cmd_chase(args: argparse.Namespace) -> dict:
     chests_opened = 0
     steps_log: list[dict] = []
     stuck_streak = 0
+    detour_attempts = 0
+    nav_costmap = LocalCostmap()
     stop_status = "MAX_STEPS_REACHED"
     last_diag: Image.Image | None = None
 
@@ -445,14 +448,35 @@ def cmd_chase(args: argparse.Namespace) -> dict:
                 time.sleep(1.0)
             continue
 
-        # 5. 2-Strike stuck circuit breaker (locked gate / railing / table obstacle)
+        # 5. Dynamic obstacle disk detour via scripts/nav/ before 2-Strike abort
+        nav_costmap.tick()
         if mv["stopped"] == "STUCK_EXHAUSTED" or (mv["moved_px"] < 2.0 and slice_ms >= 500):
+            nav_costmap.add_obstacle_heading(target_heading, reason="stall_hit")
+            nav_costmap.record_blocked_heading(target_heading, reason="stall_hit")
             stuck_streak += 1
+            if detour_attempts < 2 and res.get("goal_xy"):
+                detour_attempts += 1
+                try:
+                    mm_now = mp.crop_minimap_rgb(grab_live_pil())
+                    seg_now = mp.extract_walkable_mask(mm_now, heading_deg=cur_hdg)
+                    if seg_now.get("has_geometry"):
+                        nav_costmap.update(seg_now["walkable"], step=step_idx)
+                        gx, gy = res["goal_xy"]
+                        dp = plan_local_path(
+                            nav_costmap,
+                            NavGoal(kind="point", target_xy=(float(gx), float(gy))),
+                        )
+                        if dp.heading_deg is not None:
+                            nav_ctrl.turn_to_heading(dp.heading_deg, tol_deg=9.0, max_iters=2)
+                            continue
+                except Exception:
+                    pass
             if stuck_streak >= 2:
                 stop_status = "BLOCKED_BY_OBSTACLE_OR_GATE"
                 break
         else:
             stuck_streak = 0
+            detour_attempts = 0
 
     # Save failure/handover debug artifacts if stopped without finishing cleanly
     stop_img_path = OBSERVE_DIR / "chest_stop.jpg"

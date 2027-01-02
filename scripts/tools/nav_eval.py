@@ -36,6 +36,7 @@ for _p in (str(SCRIPTS_DIR), str(TOOLS_DIR)):
 import minimap_planner as mp  # noqa: E402
 import observe as obs_mod  # noqa: E402
 import pc_auto_story as pas  # noqa: E402
+from nav import MinimapFrame  # noqa: E402
 
 try:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -131,11 +132,11 @@ def evaluate_image(
 ) -> dict[str, Any]:
     """Evaluate minimap extraction, marker detection and heading decision on one frame."""
     t_total0 = time.perf_counter()
-    im_rgb = im.convert("RGB")
-    hdg, iou = obs_mod.detect_minimap_heading(im_rgb)
+    hdg, iou = obs_mod.detect_minimap_heading(im)
     is_world = bool(iou >= pas.WORLD_IOU_MIN)
 
-    mm_rgb = mp.crop_minimap_rgb(im_rgb)
+    frame = MinimapFrame.from_pil(im, heading_deg=hdg, heading_iou=iou, detect_heading=False)
+    mm_rgb = frame.mm_rgb
     seg = mp.extract_walkable_mask(mm_rgb, heading_deg=hdg)
     walkable = seg["walkable"]
     dist_map = seg["dist_map"]
@@ -144,12 +145,12 @@ def evaluate_image(
     walkable_px = int(seg.get("walkable_px", 0))
     extract_ms = float(seg.get("extract_ms", 0.0))
 
-    marker = _detect_quest_marker(im_rgb) if is_world else None
+    marker = _detect_quest_marker(frame) if is_world else None
     portal_fn = getattr(pas, "detect_minimap_portal_icons", None)
     portals: list[dict[str, Any]] = []
     if is_world and callable(portal_fn):
         try:
-            portals = list(portal_fn(im_rgb, walkable) or [])
+            portals = list(portal_fn(frame, walkable) or [])
         except Exception:
             portals = []
 
@@ -164,7 +165,7 @@ def evaluate_image(
         plan_fn = getattr(pas, "plan_world_heading", None)
         if callable(plan_fn):
             decision = plan_fn(
-                im_rgb,
+                frame,
                 marker=marker,
                 seg_info=seg,
                 portals=portals,
@@ -180,7 +181,7 @@ def evaluate_image(
         else:
             # Baseline behavior before Phase 0: A* if segments exist, else straight atan2 fallback
             plan, _ = mp.plan_from_pil(
-                im_rgb,
+                im.convert("RGB"),
                 target=(int(target_xy[0]), int(target_xy[1])),
                 snap_radius=snap_radius,
                 render_diag=False,
