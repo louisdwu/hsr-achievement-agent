@@ -204,12 +204,32 @@ def watchdog_alive(pid_file: pathlib.Path | str = DEFAULT_WATCHDOG_PID_FILE) -> 
     return bool(procs)
 
 
-def auto_story_alive(pid_file: pathlib.Path | str = DEFAULT_STORY_PID_FILE) -> bool | None:
-    """Return True/False when pid_file has a tracked PID, else None (unknown)."""
+def auto_story_alive(
+    pid_file: pathlib.Path | str = DEFAULT_STORY_PID_FILE,
+    *,
+    state_payload: dict[str, Any] | None = None,
+    state_file: pathlib.Path | str = DEFAULT_STATE_FILE,
+    pid_alive_fn: Callable[[int], bool] | None = None,
+) -> bool | None:
+    """Return True if story_state or pid_file tracks a live PID, False if tracked PID(s) are dead, else None."""
+    alive_fn = ctl._pid_alive if pid_alive_fn is None else pid_alive_fn
+    payload = read_json_file(state_file) if state_payload is None else state_payload
+    saw_pid = False
+
+    state_pid = payload.get("pid") if isinstance(payload, dict) else None
+    if isinstance(state_pid, int) and not isinstance(state_pid, bool) and state_pid > 0:
+        saw_pid = True
+        if alive_fn(int(state_pid)):
+            return True
+
     meta = ctl._read_pid_file(pathlib.Path(pid_file))
-    if isinstance(meta, dict) and isinstance(meta.get("pid"), int):
-        return bool(ctl._pid_alive(int(meta["pid"])))
-    return None
+    meta_pid = meta.get("pid") if isinstance(meta, dict) else None
+    if isinstance(meta_pid, int) and not isinstance(meta_pid, bool) and meta_pid > 0:
+        saw_pid = True
+        if meta_pid != state_pid and alive_fn(int(meta_pid)):
+            return True
+
+    return False if saw_pid else None
 
 
 def _short(text: Any, limit: int = 42) -> str:
@@ -408,7 +428,11 @@ def compute_view(
 ) -> dict[str, str]:
     state_payload = read_json_file(state_file)
     age = state_age_s(state_payload, now_s=now_s)
-    running = auto_story_alive(story_pid_file) if auto_story_running is None else auto_story_running
+    running = (
+        auto_story_alive(story_pid_file, state_payload=state_payload, state_file=state_file)
+        if auto_story_running is None
+        else auto_story_running
+    )
     return resolve_hud_view(
         state_payload=state_payload,
         state_age_s_value=age,
@@ -1817,7 +1841,11 @@ def build_and_run(
         last_stop = ctl.read_last_stop(DEFAULT_STOP_FILE)
         manual_stop = ctl.read_manual_stop_flag(DEFAULT_MANUAL_FLAG_FILE) is not None
         wd_running = watchdog_alive(DEFAULT_WATCHDOG_PID_FILE)
-        story_running = auto_story_alive(DEFAULT_STORY_PID_FILE)
+        story_running = auto_story_alive(
+            DEFAULT_STORY_PID_FILE,
+            state_payload=state_payload,
+            state_file=DEFAULT_STATE_FILE,
+        )
         resume_count = read_watchdog_resume_count()
         age = state_age_s(state_payload)
         view = resolve_hud_view(

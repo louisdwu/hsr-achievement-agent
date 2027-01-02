@@ -339,7 +339,10 @@ class TestComputeView(unittest.TestCase):
                 json.dumps({"state": "world", "step": 5, "action": "nav_sprint", "pid": 1, "updated_at": _iso(now)}),
                 encoding="utf-8",
             )
-            with mock.patch.object(hud, "watchdog_alive", return_value=True):
+            with (
+                mock.patch.object(hud, "watchdog_alive", return_value=True),
+                mock.patch.object(hud.ctl, "_pid_alive", return_value=True),
+            ):
                 view = hud.compute_view(
                     state_file=state_file,
                     watchdog_pid_file=watchdog_pid_file,
@@ -407,6 +410,116 @@ class TestComputeView(unittest.TestCase):
                     now_s=now.timestamp(),
                 )
             self.assertEqual(view3, {"text": "已停止（人工）", "color": "red"})
+
+
+class TestAutoStoryAlive(unittest.TestCase):
+    def test_stale_pid_file_with_live_state_pid_returns_true_and_keeps_hud_green(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            state_file = root / "story_state.json"
+            watchdog_pid_file = root / "story_watchdog.pid"
+            manual_flag = root / "manual_stop.flag"
+            stop_file = root / "last_stop.json"
+            story_pid_file = root / "story_ctl.pid"
+
+            now = datetime.now().astimezone()
+            state_payload = {
+                "state": "ui_or_dialogue",
+                "step": 107,
+                "action": "press_f_advance",
+                "pid": 23696,
+                "updated_at": _iso(now),
+            }
+            state_file.write_text(json.dumps(state_payload), encoding="utf-8")
+            story_pid_file.write_text(json.dumps({"pid": 5136}), encoding="utf-8")
+            stop_file.write_text(
+                json.dumps({
+                    "timestamp": _iso(now),
+                    "ok": False,
+                    "reason": "stall-limit",
+                }),
+                encoding="utf-8",
+            )
+
+            alive_map = {5136: False, 23696: True}
+            with mock.patch.object(hud, "read_json_file", wraps=hud.read_json_file) as read_spy:
+                self.assertTrue(
+                    hud.auto_story_alive(
+                        story_pid_file,
+                        state_payload=state_payload,
+                        state_file=state_file,
+                        pid_alive_fn=lambda pid: alive_map.get(pid, False),
+                    )
+                )
+                read_spy.assert_not_called()
+
+            # When state_payload is omitted, reads state_file on demand.
+            self.assertTrue(
+                hud.auto_story_alive(
+                    story_pid_file,
+                    state_file=state_file,
+                    pid_alive_fn=lambda pid: alive_map.get(pid, False),
+                )
+            )
+
+            # compute_view should stay green rather than falling back to stale last_stop.json.
+            with (
+                mock.patch.object(hud, "watchdog_alive", return_value=True),
+                mock.patch.object(hud.ctl, "_pid_alive", side_effect=lambda pid: alive_map.get(pid, False)),
+            ):
+                view = hud.compute_view(
+                    state_file=state_file,
+                    watchdog_pid_file=watchdog_pid_file,
+                    manual_flag_file=manual_flag,
+                    stop_file=stop_file,
+                    story_pid_file=story_pid_file,
+                    now_s=now.timestamp(),
+                )
+            self.assertEqual(view["color"], "green")
+            self.assertIn("自动剧情中", view["text"])
+            self.assertIn("107", view["text"])
+            self.assertNotIn("卡墙上限", view["text"])
+
+    def test_both_pids_dead_returns_false(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            state_file = root / "story_state.json"
+            story_pid_file = root / "story_ctl.pid"
+            story_pid_file.write_text(json.dumps({"pid": 5136}), encoding="utf-8")
+            self.assertIs(
+                hud.auto_story_alive(
+                    story_pid_file,
+                    state_payload={"pid": 23696},
+                    state_file=state_file,
+                    pid_alive_fn=lambda _pid: False,
+                ),
+                False,
+            )
+
+    def test_missing_or_invalid_pids_return_none(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            state_file = root / "story_state.json"
+            story_pid_file = root / "story_ctl.pid"
+            # Missing files
+            self.assertIsNone(
+                hud.auto_story_alive(
+                    story_pid_file,
+                    state_file=state_file,
+                    pid_alive_fn=lambda _pid: (_ for _ in ()).throw(AssertionError("should not call")),
+                )
+            )
+            # Non-integer / bool / non-positive pid values
+            story_pid_file.write_text(json.dumps({"pid": "bad"}), encoding="utf-8")
+            for bad_pid in (None, "123", True, 0, -5):
+                self.assertIsNone(
+                    hud.auto_story_alive(
+                        story_pid_file,
+                        state_payload={"pid": bad_pid},
+                        state_file=state_file,
+                        pid_alive_fn=lambda _pid: (_ for _ in ()).throw(AssertionError("should not call")),
+                    )
+                )
 
 
 class TestComputeExStyle(unittest.TestCase):
