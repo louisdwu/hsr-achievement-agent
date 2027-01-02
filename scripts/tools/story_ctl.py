@@ -984,6 +984,34 @@ def decide_hud_spawn_channel(
     return "popen" if int(session_id) == int(console_session_id) else "schtasks"
 
 
+def resolve_gui_python_executable(
+    exe: str | os.PathLike[str] | None = None,
+    *,
+    exists_fn: Callable[[str], bool] | None = None,
+) -> str:
+    """Prefer sibling `pythonw.exe` next to `exe` so GUI tools do not open a console window."""
+    raw = str(sys.executable if exe is None else exe)
+    if not raw:
+        return raw
+    if "\\" in raw and "/" not in raw:
+        win_p = pathlib.PureWindowsPath(raw)
+        if win_p.name.lower() == "pythonw.exe":
+            return raw
+        candidate = str(win_p.with_name("pythonw.exe"))
+    else:
+        p = pathlib.Path(raw)
+        if p.name.lower() == "pythonw.exe":
+            return raw
+        candidate = str(p.with_name("pythonw.exe"))
+    checker = exists_fn if exists_fn is not None else os.path.isfile
+    try:
+        if checker(candidate):
+            return candidate
+    except Exception:
+        pass
+    return raw
+
+
 def build_hud_schtasks_args(cmd: list[str], *, task_name: str = STORY_HUD_TASK_NAME) -> list[str]:
     """schtasks /Create arguments for the interactive one-shot StoryHUD task."""
     tr_value = f'"{subprocess.list2cmdline(cmd)}"'
@@ -1066,7 +1094,7 @@ def ensure_hud_running(
         channel = decide_hud_spawn_channel(
             os_name=os.name, session_id=current_session_id(), console_session_id=console_session_id()
         )
-    cmd = [sys.executable, str(STORY_HUD_PATH)]
+    cmd = [resolve_gui_python_executable(sys.executable), str(STORY_HUD_PATH)]
     if channel == "schtasks":
         try:
             res = schtasks_fn(cmd)

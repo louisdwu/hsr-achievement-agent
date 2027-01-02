@@ -55,10 +55,12 @@ for _p in (str(SCRIPTS_DIR), str(TOOLS_DIR)):
 
 import story_ctl as ctl  # noqa: E402
 
-try:
-    sys.stdout.reconfigure(encoding="utf-8")
-except Exception:
-    pass
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
 
 DEFAULT_STATE_FILE = ROOT_DIR / "cache" / "pc_bridge" / "story_state.json"
 DEFAULT_STORY_PID_FILE = ROOT_DIR / "cache" / "pc_bridge" / "story_ctl.pid"
@@ -118,11 +120,18 @@ HUD_WIDTH_MAX = 800
 HUD_WIDTH_DEFAULT = 420
 HUD_RESIZE_EDGE_PX = 9
 
-# Win32 extended window style constants (exposed for pure helper & tests).
+# Win32 extended window style & Z-order constants (exposed for pure helpers & tests).
 GWL_EXSTYLE = -20
+WS_EX_TOPMOST = 0x00000008
 WS_EX_LAYERED = 0x00080000
 WS_EX_TRANSPARENT = 0x00000020
 WS_EX_TOOLWINDOW = 0x00000080
+HWND_TOPMOST = -1
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+SWP_SHOWWINDOW = 0x0040
 
 _STOP_STATE_KEYWORDS = ("stop", "stopped", "stopping", "exception", "error", "failed", "crash", "exited")
 _STOP_ACTION_RE = re.compile(r"(?:^|[^a-z])(stop|stopped|stopping|exception|error|failed|crash|exited)(?:$|[^a-z])")
@@ -766,11 +775,70 @@ GAME_WINDOW_CLASS = "UnityWndClass"
 GAME_WINDOW_TITLES = ("崩坏：星穹铁道", "Honkai: Star Rail")
 
 
+def _configure_user32(user32: Any) -> Any:
+    """Declare 64-bit-safe ctypes argtypes/restype on user32 functions (idempotent)."""
+    import ctypes
+
+    if user32 is None:
+        return None
+    specs = (
+        ("FindWindowW", [ctypes.c_wchar_p, ctypes.c_wchar_p], ctypes.c_void_p),
+        ("FindWindowExW", [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p], ctypes.c_void_p),
+        ("GetParent", [ctypes.c_void_p], ctypes.c_void_p),
+        ("GetWindowRect", [ctypes.c_void_p, ctypes.c_void_p], ctypes.c_int),
+        ("GetWindowLongPtrW", [ctypes.c_void_p, ctypes.c_int], ctypes.c_ssize_t),
+        ("SetWindowLongPtrW", [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t], ctypes.c_ssize_t),
+        ("GetWindowLongW", [ctypes.c_void_p, ctypes.c_int], ctypes.c_long),
+        ("SetWindowLongW", [ctypes.c_void_p, ctypes.c_int, ctypes.c_long], ctypes.c_long),
+        (
+            "SetWindowPos",
+            [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint],
+            ctypes.c_int,
+        ),
+        ("IsWindowVisible", [ctypes.c_void_p], ctypes.c_int),
+        ("SystemParametersInfoW", [ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint], ctypes.c_int),
+        ("GetSystemMetrics", [ctypes.c_int], ctypes.c_int),
+    )
+    for name, argtypes, restype in specs:
+        fn = getattr(user32, name, None)
+        if fn is None:
+            continue
+        try:
+            fn.argtypes = argtypes
+            fn.restype = restype
+        except Exception:
+            pass
+    return user32
+
+
+def _configure_kernel32(kernel32: Any) -> Any:
+    """Declare 64-bit-safe ctypes argtypes/restype on kernel32 mutex helpers."""
+    import ctypes
+
+    if kernel32 is None:
+        return None
+    specs = (
+        ("CreateMutexW", [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p], ctypes.c_void_p),
+        ("ReleaseMutex", [ctypes.c_void_p], ctypes.c_int),
+        ("CloseHandle", [ctypes.c_void_p], ctypes.c_int),
+    )
+    for name, argtypes, restype in specs:
+        fn = getattr(kernel32, name, None)
+        if fn is None:
+            continue
+        try:
+            fn.argtypes = argtypes
+            fn.restype = restype
+        except Exception:
+            pass
+    return kernel32
+
+
 def _user32():
     import ctypes
 
     try:
-        return ctypes.windll.user32
+        return _configure_user32(ctypes.windll.user32)
     except Exception:
         return None
 
@@ -823,21 +891,148 @@ def compute_ex_style(style: int, *, click_through: bool) -> int:
     return base & ~WS_EX_TRANSPARENT
 
 
-def _set_click_through(hwnd: int, *, click_through: bool = True) -> bool:
+def _resolve_target_hwnd(hwnd0: int, *, user32: Any = None) -> tuple[int, int]:
+    """Return (target_hwnd, parent_hwnd) using 64-bit-safe GetParent."""
+    if user32 is None:
+        user32 = _user32()
+    parent = 0
+    if user32 is not None and hwnd0:
+        try:
+            parent = int(user32.GetParent(hwnd0) or 0)
+        except Exception:
+            parent = 0
+    return (parent or int(hwnd0 or 0)), parent
+
+
+def ensure_topmost(
+    hwnd: int,
+    *,
+    x: int | None = None,
+    y: int | None = None,
+    w: int | None = None,
+    h: int | None = None,
+    user32: Any = None,
+    frame_changed: bool = False,
+) -> bool:
+    """Keep `hwnd` above the taskbar (HWND_TOPMOST) and visible without stealing focus."""
+    if user32 is None:
+        user32 = _user32()
+    if user32 is None or not hwnd:
+        return False
+    flags = SWP_NOACTIVATE | SWP_SHOWWINDOW
+    if frame_changed:
+        flags |= SWP_FRAMECHANGED
+    if x is None or y is None or w is None or h is None:
+        flags |= SWP_NOMOVE | SWP_NOSIZE
+        px, py, pw, ph = 0, 0, 0, 0
+    else:
+        px, py, pw, ph = int(x), int(y), max(1, int(w)), max(1, int(h))
+    try:
+        set_pos = getattr(user32, "SetWindowPos", None)
+        if set_pos is None:
+            return False
+        return bool(set_pos(hwnd, HWND_TOPMOST, px, py, pw, ph, flags))
+    except Exception:
+        return False
+
+
+def _get_window_ex_style(hwnd: int, *, user32: Any = None) -> int | None:
+    if user32 is None:
+        user32 = _user32()
+    if user32 is None or not hwnd:
+        return None
+    get_long = getattr(user32, "GetWindowLongPtrW", None) or getattr(user32, "GetWindowLongW", None)
+    if get_long is None:
+        return None
+    try:
+        return int(get_long(hwnd, GWL_EXSTYLE))
+    except Exception:
+        return None
+
+
+def _set_click_through(hwnd: int, *, click_through: bool = True, user32: Any = None) -> bool:
     """Apply WS_EX_LAYERED|WS_EX_TOOLWINDOW (+WS_EX_TRANSPARENT when click_through).
 
     The taskbar-embedded mode passes click_through=False so the strip can be
     dragged; the fallback strip keeps the pass-through overlay behavior.
     """
-    user32 = _user32()
+    if user32 is None:
+        user32 = _user32()
     if user32 is None or not hwnd:
         return False
-    get_long = getattr(user32, "GetWindowLongPtrW", None) or user32.GetWindowLongW
-    set_long = getattr(user32, "SetWindowLongPtrW", None) or user32.SetWindowLongW
+    get_long = getattr(user32, "GetWindowLongPtrW", None) or getattr(user32, "GetWindowLongW", None)
+    set_long = getattr(user32, "SetWindowLongPtrW", None) or getattr(user32, "SetWindowLongW", None)
+    if get_long is None or set_long is None:
+        return False
     try:
         style = int(get_long(hwnd, GWL_EXSTYLE))
         new_style = compute_ex_style(style, click_through=click_through)
         set_long(hwnd, GWL_EXSTYLE, new_style)
+        ensure_topmost(hwnd, user32=user32, frame_changed=True)
+        return True
+    except Exception:
+        return False
+
+
+def query_window_diag(hwnd: int, *, user32: Any = None) -> dict[str, Any]:
+    """Best-effort Win32 diagnostic snapshot (rect, visible, ex_style) for `hwnd`."""
+    import ctypes
+
+    if user32 is None:
+        user32 = _user32()
+    out: dict[str, Any] = {"rect": None, "visible": None, "ex_style": None}
+    if user32 is None or not hwnd:
+        return out
+    try:
+        rect = _new_rect()
+        if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            out["rect"] = _rect_to_tuple(rect)
+    except Exception:
+        pass
+    try:
+        is_vis = getattr(user32, "IsWindowVisible", None)
+        if is_vis is not None:
+            out["visible"] = bool(is_vis(hwnd))
+    except Exception:
+        pass
+    out["ex_style"] = _get_window_ex_style(hwnd, user32=user32)
+    return out
+
+
+def format_startup_diag_line(
+    *,
+    hwnd: int,
+    parent: int,
+    rect: tuple[int, int, int, int] | None,
+    tb: tuple[int, int, int, int] | None,
+    visible: bool | None,
+    ex_style: int | None,
+    python_exe: str | None = None,
+    ts: str | None = None,
+) -> str:
+    """Single-line startup diagnostic log entry written once after initial placement."""
+    if ts is None:
+        try:
+            ts = datetime.now().astimezone().isoformat(timespec="seconds")
+        except (OSError, OverflowError, ValueError):
+            ts = f"{time.time():.1f}"
+    exe = sys.executable if python_exe is None else python_exe
+    rect_str = f"({rect[0]},{rect[1]},{rect[2]},{rect[3]})" if rect is not None else "None"
+    tb_str = f"({tb[0]},{tb[1]},{tb[2]},{tb[3]})" if tb is not None else "None"
+    ex_str = f"0x{int(ex_style) & 0xFFFFFFFF:x}" if ex_style is not None else "None"
+    return (
+        f"[{ts}] [startup] started hwnd={hex(int(hwnd))} parent={hex(int(parent))} "
+        f"rect={rect_str} tb={tb_str} visible={visible} ex_style={ex_str} python={exe}\n"
+    )
+
+
+def append_hud_log_line(log_path: pathlib.Path | str, line: str) -> bool:
+    """Best-effort UTF-8 append to `story_hud.log`."""
+    try:
+        p = pathlib.Path(log_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open("a", encoding="utf-8") as fh:
+            fh.write(line if line.endswith("\n") else line + "\n")
         return True
     except Exception:
         return False
@@ -866,14 +1061,14 @@ def acquire_hud_mutex(
     import ctypes
 
     if create_mutex_fn is None:
-        kernel32 = ctypes.WinDLL("kernel32.dll", use_last_error=True)
+        kernel32 = _configure_kernel32(ctypes.WinDLL("kernel32.dll", use_last_error=True))
 
         def create_mutex_fn(n: str) -> tuple[int, int]:
             handle = kernel32.CreateMutexW(None, False, n)
-            return int(handle), int(ctypes.get_last_error())
+            return int(handle or 0), int(ctypes.get_last_error())
 
     if close_fn is None:
-        kernel32 = ctypes.WinDLL("kernel32.dll", use_last_error=True)
+        kernel32 = _configure_kernel32(ctypes.WinDLL("kernel32.dll", use_last_error=True))
 
         def close_fn(h: int) -> None:
             kernel32.CloseHandle(h)
@@ -903,7 +1098,7 @@ def release_hud_mutex(handle: int | None, *, release_fn: Callable[[int], None] |
             return
         import ctypes
 
-        kernel32 = ctypes.WinDLL("kernel32.dll", use_last_error=True)
+        kernel32 = _configure_kernel32(ctypes.WinDLL("kernel32.dll", use_last_error=True))
         kernel32.ReleaseMutex(handle)
         kernel32.CloseHandle(handle)
     except Exception:
@@ -1253,6 +1448,7 @@ def build_and_run(
         "watchdog_running": False,
         "auto_story_running": None,
         "resume_count": None,
+        "startup_logged": False,
     }
     hwnd0 = root.winfo_id()
 
@@ -1296,12 +1492,26 @@ def build_and_run(
         apply_style(click_through=(desired == "through"))
         st["style"] = desired
 
+    def _ensure_tk_visible() -> None:
+        if st["dragging"] or st["menu_open"]:
+            return
+        try:
+            if root.state() in ("withdrawn", "iconic"):
+                root.deiconify()
+        except Exception:
+            pass
+        try:
+            root.attributes("-topmost", True)
+            root.lift()
+        except Exception:
+            pass
+
     def apply_style(*, click_through: bool) -> None:
         try:
             user32 = _user32()
             if user32 is not None:
-                parent = user32.GetParent(hwnd0)
-                _set_click_through(parent or hwnd0, click_through=click_through)
+                target, _parent = _resolve_target_hwnd(hwnd0, user32=user32)
+                _set_click_through(target, click_through=click_through, user32=user32)
         except Exception as exc:
             err_logger.log("apply_style", exc)
 
@@ -1316,6 +1526,11 @@ def build_and_run(
         x = clamp_taskbar_x(st["x"], tb, w)
         st["x"], st["w"] = x, w
         root.geometry(f"{w}x{th}+{x}+{tt}")
+        root.update_idletasks()
+        if not st["menu_open"]:
+            _ensure_tk_visible()
+            target, _parent = _resolve_target_hwnd(hwnd0)
+            ensure_topmost(target, x=x, y=tt, w=w, h=th)
 
     def place_fallback() -> None:
         w = max(1, root.winfo_reqwidth())
@@ -1328,7 +1543,13 @@ def build_and_run(
             screen=screen_size(),
             work_area=primary_work_area(),
         )
-        root.geometry(f"{w}x{h}+{max(0, pos[0])}+{max(0, pos[1])}")
+        px, py = max(0, pos[0]), max(0, pos[1])
+        root.geometry(f"{w}x{h}+{px}+{py}")
+        root.update_idletasks()
+        if not st["menu_open"]:
+            _ensure_tk_visible()
+            target, _parent = _resolve_target_hwnd(hwnd0)
+            ensure_topmost(target, x=px, y=py, w=w, h=h)
 
     # --- Tooltip ---
 
@@ -1615,6 +1836,7 @@ def build_and_run(
         st["auto_story_running"] = story_running
         st["resume_count"] = resume_count
 
+        tb: tuple[int, int, int, int] | None = None
         if not st["dragging"]:
             tb = find_taskbar_rect()
             if tb is not None:
@@ -1625,6 +1847,21 @@ def build_and_run(
                 place_fallback()
         _update_label_text()
         root.update_idletasks()
+        if not st["startup_logged"]:
+            st["startup_logged"] = True
+            target, parent = _resolve_target_hwnd(hwnd0)
+            diag = query_window_diag(target)
+            append_hud_log_line(
+                log_file,
+                format_startup_diag_line(
+                    hwnd=hwnd0,
+                    parent=parent,
+                    rect=diag["rect"],
+                    tb=tb,
+                    visible=diag["visible"],
+                    ex_style=diag["ex_style"],
+                ),
+            )
 
     def tick_once_refresh() -> None:
         try:
@@ -1662,11 +1899,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.print_once:
         import json as _json
 
-        print(_json.dumps(compute_view(), ensure_ascii=False))
+        if sys.stdout is not None:
+            print(_json.dumps(compute_view(), ensure_ascii=False))
         return 0
     mutex_handle = acquire_hud_mutex()
     if mutex_handle is None:
-        print(f"story_hud: another instance already holds {HUD_MUTEX_NAME}; exiting.", file=sys.stderr)
+        if sys.stderr is not None:
+            try:
+                print(f"story_hud: another instance already holds {HUD_MUTEX_NAME}; exiting.", file=sys.stderr)
+            except Exception:
+                pass
         return 2
     try:
         build_and_run(refresh_s=args.refresh_s, alpha=args.alpha, anchor=args.anchor)

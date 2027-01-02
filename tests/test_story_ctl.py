@@ -703,5 +703,62 @@ class TestEnsureHudRunning(unittest.TestCase):
         self.assertEqual(res["hud_pid"], 5150)
 
 
+class TestResolveGuiPythonExecutable(unittest.TestCase):
+    def test_returns_sibling_pythonw_when_present_windows_path(self):
+        exe = r"D:\Documents\hsr-agent\.venv\Scripts\python.exe"
+        expected = r"D:\Documents\hsr-agent\.venv\Scripts\pythonw.exe"
+        got = ctl.resolve_gui_python_executable(exe, exists_fn=lambda p: p == expected)
+        self.assertEqual(got, expected)
+
+    def test_falls_back_when_pythonw_missing(self):
+        exe = r"D:\Documents\hsr-agent\.venv\Scripts\python.exe"
+        self.assertEqual(ctl.resolve_gui_python_executable(exe, exists_fn=lambda p: False), exe)
+
+    def test_keeps_pythonw_unchanged(self):
+        exe = r"D:\Documents\hsr-agent\.venv\Scripts\pythonw.exe"
+        self.assertEqual(ctl.resolve_gui_python_executable(exe, exists_fn=lambda p: False), exe)
+
+    def test_filesystem_roundtrip_with_tempdir(self):
+        with tempfile.TemporaryDirectory() as td:
+            py = pathlib.Path(td) / "python.exe"
+            py.write_text("", encoding="utf-8")
+            self.assertEqual(ctl.resolve_gui_python_executable(py), str(py))
+            pyw = pathlib.Path(td) / "pythonw.exe"
+            pyw.write_text("", encoding="utf-8")
+            self.assertEqual(ctl.resolve_gui_python_executable(py), str(pyw))
+
+    def test_build_hud_schtasks_args_preserves_pythonw(self):
+        cmd = [r"D:\Documents\hsr-agent\.venv\Scripts\pythonw.exe", r"D:\Documents\hsr-agent\scripts\tools\story_hud.py"]
+        args = ctl.build_hud_schtasks_args(cmd)
+        tr_value = args[args.index("/TR") + 1]
+        self.assertIn("pythonw.exe", tr_value)
+        self.assertIn("story_hud.py", tr_value)
+        self.assertNotIn("python.exe", tr_value)
+
+    def test_ensure_hud_running_uses_resolved_gui_python_for_schtasks_and_popen(self):
+        gui_py = r"D:\fake\.venv\Scripts\pythonw.exe"
+        seen_schtasks: list[list[str]] = []
+        with mock.patch.object(ctl, "resolve_gui_python_executable", return_value=gui_py):
+            res_s = ctl.ensure_hud_running(
+                hud_process_lister=lambda: [],
+                channel="schtasks",
+                schtasks_fn=lambda cmd: seen_schtasks.append(list(cmd)) or {"ok": True},
+            )
+            self.assertTrue(res_s["ok"])
+            self.assertEqual(seen_schtasks[0][0], gui_py)
+            with tempfile.TemporaryDirectory() as td:
+                proc = mock.MagicMock()
+                proc.pid = 777
+                popen = mock.MagicMock(return_value=proc)
+                res_p = ctl.ensure_hud_running(
+                    hud_process_lister=lambda: [],
+                    channel="popen",
+                    popen_fn=popen,
+                    hud_log_file=pathlib.Path(td) / "story_hud.log",
+                )
+                self.assertTrue(res_p["ok"])
+                self.assertEqual(popen.call_args.args[0][0], gui_py)
+
+
 if __name__ == "__main__":
     unittest.main()

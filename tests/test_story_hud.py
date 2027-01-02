@@ -790,5 +790,166 @@ class TestHudLayoutPersistence(unittest.TestCase):
             self.assertEqual(hud.load_hud_layout(path), {"x": 5, "width": 300})
 
 
+class TestWin32TopmostAndDiag(unittest.TestCase):
+    def test_ensure_topmost_with_bounds_uses_noactivate_and_showwindow(self):
+        calls: list[tuple] = []
+
+        class FakeUser32:
+            def SetWindowPos(self, hwnd, after, x, y, w, h, flags):
+                calls.append((hwnd, after, x, y, w, h, flags))
+                return 1
+
+        ok = hud.ensure_topmost(0x1234, x=100, y=1032, w=420, h=48, user32=FakeUser32())
+        self.assertTrue(ok)
+        self.assertEqual(
+            calls,
+            [(0x1234, hud.HWND_TOPMOST, 100, 1032, 420, 48, hud.SWP_NOACTIVATE | hud.SWP_SHOWWINDOW)],
+        )
+
+    def test_ensure_topmost_without_bounds_and_frame_changed(self):
+        calls: list[tuple] = []
+
+        class FakeUser32:
+            def SetWindowPos(self, hwnd, after, x, y, w, h, flags):
+                calls.append((hwnd, after, x, y, w, h, flags))
+                return 1
+
+        ok = hud.ensure_topmost(0x5678, user32=FakeUser32(), frame_changed=True)
+        self.assertTrue(ok)
+        expected_flags = hud.SWP_NOACTIVATE | hud.SWP_SHOWWINDOW | hud.SWP_NOMOVE | hud.SWP_NOSIZE | hud.SWP_FRAMECHANGED
+        self.assertEqual(calls, [(0x5678, hud.HWND_TOPMOST, 0, 0, 0, 0, expected_flags)])
+
+    def test_ensure_topmost_handles_missing_user32_and_errors(self):
+        self.assertFalse(hud.ensure_topmost(0, user32=object()))
+
+        class BrokenUser32:
+            def SetWindowPos(self, *args):
+                raise RuntimeError("boom")
+
+        self.assertFalse(hud.ensure_topmost(0x1, user32=BrokenUser32()))
+        with mock.patch.object(hud, "_user32", return_value=None):
+            self.assertFalse(hud.ensure_topmost(0x1))
+
+    def test_configure_user32_and_kernel32_set_64bit_signatures(self):
+        import ctypes
+
+        class DummyFn:
+            def __init__(self):
+                self.argtypes = None
+                self.restype = None
+
+        class DummyUser32:
+            def __init__(self):
+                for name in (
+                    "FindWindowW",
+                    "FindWindowExW",
+                    "GetParent",
+                    "GetWindowRect",
+                    "GetWindowLongPtrW",
+                    "SetWindowLongPtrW",
+                    "GetWindowLongW",
+                    "SetWindowLongW",
+                    "SetWindowPos",
+                    "IsWindowVisible",
+                    "SystemParametersInfoW",
+                    "GetSystemMetrics",
+                ):
+                    setattr(self, name, DummyFn())
+
+        class DummyKernel32:
+            def __init__(self):
+                for name in ("CreateMutexW", "ReleaseMutex", "CloseHandle"):
+                    setattr(self, name, DummyFn())
+
+        u = hud._configure_user32(DummyUser32())
+        self.assertIs(u.GetParent.restype, ctypes.c_void_p)
+        self.assertEqual(u.GetParent.argtypes, [ctypes.c_void_p])
+        self.assertIs(u.GetWindowLongPtrW.restype, ctypes.c_ssize_t)
+        self.assertEqual(u.SetWindowLongPtrW.argtypes, [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t])
+        self.assertEqual(u.SetWindowPos.argtypes[0], ctypes.c_void_p)
+        self.assertEqual(u.SetWindowPos.argtypes[1], ctypes.c_void_p)
+        self.assertIs(u.IsWindowVisible.restype, ctypes.c_int)
+
+        k = hud._configure_kernel32(DummyKernel32())
+        self.assertIs(k.CreateMutexW.restype, ctypes.c_void_p)
+        self.assertEqual(k.ReleaseMutex.argtypes, [ctypes.c_void_p])
+        self.assertEqual(k.CloseHandle.argtypes, [ctypes.c_void_p])
+
+    def test_resolve_target_hwnd_handles_64bit_parent_and_fallback(self):
+        big_parent = 0x123456789ABC
+
+        class FakeUser32:
+            def __init__(self, ret):
+                self.ret = ret
+
+            def GetParent(self, hwnd):
+                return self.ret
+
+        self.assertEqual(hud._resolve_target_hwnd(0x111, user32=FakeUser32(big_parent)), (big_parent, big_parent))
+        self.assertEqual(hud._resolve_target_hwnd(0x111, user32=FakeUser32(0)), (0x111, 0))
+        self.assertEqual(hud._resolve_target_hwnd(0x111, user32=FakeUser32(None)), (0x111, 0))
+
+    def test_set_click_through_clears_transparent_and_calls_frame_changed(self):
+        ops: list[tuple] = []
+
+        class FakeUser32:
+            def GetWindowLongPtrW(self, hwnd, idx):
+                return hud.WS_EX_TOPMOST | hud.WS_EX_LAYERED | hud.WS_EX_TRANSPARENT
+
+            def SetWindowLongPtrW(self, hwnd, idx, val):
+                ops.append(("set_long", hwnd, idx, val))
+                return val
+
+            def SetWindowPos(self, hwnd, after, x, y, w, h, flags):
+                ops.append(("set_pos", hwnd, after, flags))
+                return 1
+
+        self.assertTrue(hud._set_click_through(0xABC, click_through=False, user32=FakeUser32()))
+        self.assertEqual(ops[0][0], "set_long")
+        new_style = ops[0][3]
+        self.assertTrue(new_style & hud.WS_EX_TOPMOST)
+        self.assertTrue(new_style & hud.WS_EX_LAYERED)
+        self.assertTrue(new_style & hud.WS_EX_TOOLWINDOW)
+        self.assertFalse(new_style & hud.WS_EX_TRANSPARENT)
+        self.assertEqual(ops[1][0], "set_pos")
+        self.assertEqual(ops[1][2], hud.HWND_TOPMOST)
+        self.assertTrue(ops[1][3] & hud.SWP_FRAMECHANGED)
+        self.assertTrue(ops[1][3] & hud.SWP_NOACTIVATE)
+        self.assertTrue(ops[1][3] & hud.SWP_SHOWWINDOW)
+
+    def test_format_and_append_startup_diag_line(self):
+        line = hud.format_startup_diag_line(
+            hwnd=0x1010,
+            parent=0x2020,
+            rect=(1056, 1032, 420, 48),
+            tb=(0, 1032, 1920, 48),
+            visible=True,
+            ex_style=hud.WS_EX_TOPMOST | hud.WS_EX_LAYERED | hud.WS_EX_TOOLWINDOW,
+            python_exe=r"D:\venv\Scripts\pythonw.exe",
+            ts="2027-01-02T21:15:00+08:00",
+        )
+        self.assertIn("started hwnd=0x1010 parent=0x2020", line)
+        self.assertIn("rect=(1056,1032,420,48)", line)
+        self.assertIn("tb=(0,1032,1920,48)", line)
+        self.assertIn("visible=True", line)
+        self.assertIn("ex_style=0x80088", line)
+        self.assertIn(r"python=D:\venv\Scripts\pythonw.exe", line)
+        self.assertTrue(line.endswith("\n"))
+
+        with tempfile.TemporaryDirectory() as td:
+            log_path = pathlib.Path(td) / "sub" / "story_hud.log"
+            self.assertTrue(hud.append_hud_log_line(log_path, line))
+            self.assertEqual(log_path.read_text(encoding="utf-8"), line)
+
+    def test_main_handles_none_streams_when_mutex_held(self):
+        with (
+            mock.patch.object(hud, "acquire_hud_mutex", return_value=None),
+            mock.patch.object(hud.sys, "stdout", None),
+            mock.patch.object(hud.sys, "stderr", None),
+        ):
+            rc = hud.main([])
+        self.assertEqual(rc, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
