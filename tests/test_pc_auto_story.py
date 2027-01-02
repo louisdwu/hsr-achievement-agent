@@ -908,6 +908,13 @@ class TestPCAutoStoryStallSnapshots(unittest.TestCase):
             "combat": {"in_combat": False},
         }
 
+    def test_stall_keep_default_is_100(self):
+        self.assertEqual(pas.STALL_SNAPSHOT_KEEP, 100)
+        parser = pas.build_parser()
+        args = parser.parse_args([])
+        self.assertEqual(args.stall_keep, 100)
+        self.assertEqual(parser.parse_args(["--stall-keep", "7"]).stall_keep, 7)
+
     def test_save_writes_jpeg_and_prunes_to_keep(self):
         with tempfile.TemporaryDirectory() as td:
             out = pathlib.Path(td) / "stalls"

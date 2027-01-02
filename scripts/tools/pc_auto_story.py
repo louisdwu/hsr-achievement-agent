@@ -42,7 +42,7 @@ ROOT_DIR = SCRIPTS_DIR.parent
 DEFAULT_STOP_FILE = ROOT_DIR / "cache" / "pc_bridge" / "last_stop.json"
 DEFAULT_STATE_FILE = ROOT_DIR / "cache" / "pc_bridge" / "story_state.json"
 STALL_DIR = ROOT_DIR / "cache" / "pc_bridge" / "stalls"
-STALL_SNAPSHOT_KEEP = 20
+STALL_SNAPSHOT_KEEP = 100
 AUDIT_LOG_HINT = (
     "Lumine2-9070GRE/standalone/windows-rocm-dev5/audit_log.py "
     "(results/logs/audit/activity.jsonl) / pc_bridge note RPC"
@@ -548,11 +548,12 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
     stop_file = _resolve_stop_file(args)
     state_file = _resolve_state_file(args)
     stall_dir = _resolve_stall_dir(args)
+    stall_keep = max(1, int(getattr(args, "stall_keep", STALL_SNAPSHOT_KEEP)))
     game_pid = os.getpid()
 
     def _snap(event: str) -> None:
         # Best-effort evidence snapshot of the current frame (prev_im == latest capture).
-        save_stall_snapshot(prev_im, step=max(0, steps_run - 1), event=event, out_dir=stall_dir)
+        save_stall_snapshot(prev_im, step=max(0, steps_run - 1), event=event, out_dir=stall_dir, keep=stall_keep)
 
     prev_im: Image.Image | None = None
     stall_anchor_im: Image.Image | None = None
@@ -959,7 +960,7 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
     except Exception as exc:
         stop_reason = f"exception:{type(exc).__name__}:{str(exc)[:200]}"
         try:
-            save_stall_snapshot(prev_im, step=max(0, steps_run - 1), event="exception", out_dir=stall_dir)
+            save_stall_snapshot(prev_im, step=max(0, steps_run - 1), event="exception", out_dir=stall_dir, keep=stall_keep)
         except Exception:
             pass
         raise
@@ -1021,6 +1022,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--stall-dir",
         default=None,
         help="Override stall snapshot directory (default: cache/pc_bridge/stalls; not written on --dry-run)",
+    )
+    ap.add_argument(
+        "--stall-keep",
+        type=int,
+        default=STALL_SNAPSHOT_KEEP,
+        help="Rolling keep count for stall snapshots (default 100; oldest pruned beyond this)",
     )
     return ap
 
