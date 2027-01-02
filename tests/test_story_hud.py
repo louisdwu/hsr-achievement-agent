@@ -61,6 +61,180 @@ class TestResolveHudView(unittest.TestCase):
         view = hud.resolve_hud_view(**base)
         self.assertEqual(view, {"text": "已停止（人工）", "color": "red"})
 
+    def test_fresh_manual_stop_flag_is_immediately_red(self):
+        view = hud.resolve_hud_view(
+            state_payload={"state": "world", "step": 10, "action": "nav_sprint"},
+            state_age_s_value=1.0,
+            manual_stop=True,
+            watchdog_running=True,
+            last_stop=None,
+        )
+        self.assertEqual(view, {"text": "已停止（人工）", "color": "red"})
+
+    def test_fresh_stopped_exception_is_never_green(self):
+        # Exact regression from live HUD: fresh updated_at, step 0, exception action.
+        now = datetime.now().astimezone()
+        view = hud.resolve_hud_view(
+            state_payload={
+                "state": "stopped",
+                "step": 0,
+                "action": "exception:PCBridgeError:target is not foreground",
+                "updated_at": _iso(now),
+            },
+            state_age_s_value=1.0,
+            manual_stop=False,
+            watchdog_running=True,
+            last_stop={
+                "timestamp": _iso(now),
+                "ok": False,
+                "reason": "exception:PCBridgeError:target is not foreground",
+            },
+        )
+        self.assertEqual(view["color"], "orange")
+        self.assertIn("窗口失焦", view["text"])
+        self.assertNotIn("自动剧情中", view["text"])
+
+        # Same fresh crash when watchdog is NOT running -> red.
+        view_no_wd = hud.resolve_hud_view(
+            state_payload={
+                "state": "stopped",
+                "step": 0,
+                "action": "exception:PCBridgeError:target is not foreground",
+                "updated_at": _iso(now),
+            },
+            state_age_s_value=1.0,
+            manual_stop=False,
+            watchdog_running=False,
+            last_stop=None,
+        )
+        self.assertEqual(view_no_wd["color"], "red")
+        self.assertIn("窗口失焦", view_no_wd["text"])
+
+    def test_fresh_state_with_error_status_or_reason_is_stopped(self):
+        view_status = hud.resolve_hud_view(
+            state_payload={"status": "error", "step": 3, "action": "noop"},
+            state_age_s_value=2.0,
+            manual_stop=False,
+            watchdog_running=True,
+            last_stop=None,
+        )
+        self.assertEqual(view_status["color"], "orange")
+
+        view_reason = hud.resolve_hud_view(
+            state_payload={"state": "world", "step": 12, "reason": "stall-limit"},
+            state_age_s_value=2.0,
+            manual_stop=False,
+            watchdog_running=True,
+            last_stop=None,
+        )
+        self.assertEqual(view_reason["color"], "orange")
+        self.assertIn("卡墙上限", view_reason["text"])
+
+    def test_fresh_clean_stop_is_gray_with_short_reason(self):
+        view = hud.resolve_hud_view(
+            state_payload={"state": "stopped", "step": 400, "action": "max-steps"},
+            state_age_s_value=2.0,
+            manual_stop=False,
+            watchdog_running=True,
+            last_stop={"ok": True, "reason": "max-steps"},
+        )
+        self.assertEqual(view, {"text": "已停止：步数上限", "color": "gray"})
+
+    def test_last_stop_supersedes_fresh_running_state(self):
+        now = datetime.now().astimezone()
+        # last_stop is 1s AFTER story_state.updated_at -> not green!
+        view = hud.resolve_hud_view(
+            state_payload={
+                "state": "dialogue_skip",
+                "step": 15,
+                "action": "click_skip_and_confirm",
+                "updated_at": _iso(now - timedelta(seconds=1)),
+            },
+            state_age_s_value=2.0,
+            manual_stop=False,
+            watchdog_running=True,
+            last_stop={
+                "timestamp": _iso(now),
+                "ok": False,
+                "reason": "exception:PCBridgeError:target is not foreground",
+            },
+            auto_story_running=False,
+        )
+        self.assertEqual(view["color"], "orange")
+        self.assertIn("窗口失焦", view["text"])
+
+        # Same timestamp skew without explicit auto_story_running (None) -> still not green.
+        view_none = hud.resolve_hud_view(
+            state_payload={
+                "state": "dialogue_skip",
+                "step": 15,
+                "action": "click_skip_and_confirm",
+                "updated_at": _iso(now),
+            },
+            state_age_s_value=1.0,
+            manual_stop=False,
+            watchdog_running=True,
+            last_stop={
+                "timestamp": _iso(now - timedelta(seconds=1)),
+                "ok": False,
+                "reason": "ui-stuck-limit",
+            },
+            auto_story_running=None,
+        )
+        self.assertEqual(view_none["color"], "orange")
+        self.assertIn("界面卡住", view_none["text"])
+
+    def test_older_last_stop_does_not_override_fresh_running_state(self):
+        now = datetime.now().astimezone()
+        view = hud.resolve_hud_view(
+            state_payload={
+                "state": "dialogue_skip",
+                "step": 1,
+                "action": "click_skip_and_confirm",
+                "updated_at": _iso(now),
+            },
+            state_age_s_value=1.0,
+            manual_stop=False,
+            watchdog_running=True,
+            last_stop={
+                "timestamp": _iso(now - timedelta(seconds=14)),
+                "ok": False,
+                "reason": "exception:PCBridgeError:target is not foreground",
+            },
+            auto_story_running=True,
+        )
+        self.assertEqual(view["color"], "green")
+        self.assertIn("自动剧情中", view["text"])
+
+    def test_auto_story_running_false_prevents_green(self):
+        view = hud.resolve_hud_view(
+            state_payload={"state": "world", "step": 2, "action": "nav_sprint"},
+            state_age_s_value=1.0,
+            manual_stop=False,
+            watchdog_running=True,
+            last_stop={"ok": False, "reason": "blocked-f-prompt"},
+            auto_story_running=False,
+        )
+        self.assertEqual(view["color"], "orange")
+        self.assertIn("安全拦截", view["text"])
+
+    def test_auto_story_running_true_survives_racy_last_stop(self):
+        now = datetime.now().astimezone()
+        view = hud.resolve_hud_view(
+            state_payload={
+                "state": "starting",
+                "step": 0,
+                "action": "start",
+                "updated_at": _iso(now),
+            },
+            state_age_s_value=0.5,
+            manual_stop=False,
+            watchdog_running=True,
+            last_stop={"timestamp": _iso(now), "ok": False, "reason": "stall-limit"},
+            auto_story_running=True,
+        )
+        self.assertEqual(view["color"], "green")
+
     def test_missing_state_or_watchdog_off_is_gray(self):
         view = hud.resolve_hud_view(
             state_payload=None,
@@ -111,6 +285,33 @@ class TestResolveHudView(unittest.TestCase):
         self.assertLessEqual(len(view["text"]), 80)
 
 
+class TestFormatStopReasonShort(unittest.TestCase):
+    def test_known_reasons_map_to_short_chinese(self):
+        self.assertEqual(
+            hud.format_stop_reason_short("exception:PCBridgeError:target is not foreground"),
+            "窗口失焦",
+        )
+        self.assertEqual(hud.format_stop_reason_short("stall-limit"), "卡墙上限")
+        self.assertEqual(hud.format_stop_reason_short("ui-stuck-limit"), "界面卡住")
+        self.assertEqual(hud.format_stop_reason_short("max-steps"), "步数上限")
+        self.assertEqual(hud.format_stop_reason_short("max-minutes"), "时长上限")
+        self.assertEqual(hud.format_stop_reason_short("blocked-f-prompt"), "安全拦截")
+        self.assertEqual(hud.format_stop_reason_short("manual_stop"), "人工停止")
+        self.assertEqual(hud.format_stop_reason_short("KeyboardInterrupt"), "手动中断")
+        self.assertEqual(hud.format_stop_reason_short("unsupported aspect ratio 16:10"), "分辨率不符")
+
+    def test_empty_black_flat_keeps_pcbridgeerror(self):
+        out = hud.format_stop_reason_short("exception:PCBridgeError:empty/black/flat capture")
+        self.assertIn("PCBridgeError", out)
+        self.assertIn("画面异常", out)
+        self.assertEqual(hud.format_stop_reason_short("empty/black/flat capture"), "画面异常")
+
+    def test_unknown_and_empty_fallbacks(self):
+        self.assertEqual(hud.format_stop_reason_short(None), "未知原因")
+        self.assertEqual(hud.format_stop_reason_short("   "), "未知原因")
+        self.assertEqual(hud.format_stop_reason_short("exception:SomeCustomError:boom"), "SomeCustomError:boom")
+
+
 class TestStateAge(unittest.TestCase):
     def test_state_age_s_parses_updated_at(self):
         now = datetime.now().astimezone()
@@ -131,6 +332,7 @@ class TestComputeView(unittest.TestCase):
             watchdog_pid_file = root / "story_watchdog.pid"
             manual_flag = root / "manual_stop.flag"
             stop_file = root / "last_stop.json"
+            story_pid_file = root / "story_ctl.pid"
 
             now = datetime.now().astimezone()
             state_file.write_text(
@@ -143,10 +345,36 @@ class TestComputeView(unittest.TestCase):
                     watchdog_pid_file=watchdog_pid_file,
                     manual_flag_file=manual_flag,
                     stop_file=stop_file,
+                    story_pid_file=story_pid_file,
                     now_s=now.timestamp(),
                 )
             self.assertEqual(view["color"], "green")
             self.assertIn("nav_sprint", view["text"])
+
+            # Fresh state + dead story pid + newer last_stop -> orange (not green).
+            stop_file.write_text(
+                json.dumps({
+                    "timestamp": _iso(now),
+                    "ok": False,
+                    "reason": "exception:PCBridgeError:target is not foreground",
+                }),
+                encoding="utf-8",
+            )
+            story_pid_file.write_text(json.dumps({"pid": 999999}), encoding="utf-8")
+            with (
+                mock.patch.object(hud, "watchdog_alive", return_value=True),
+                mock.patch.object(hud.ctl, "_pid_alive", return_value=False),
+            ):
+                view_dead = hud.compute_view(
+                    state_file=state_file,
+                    watchdog_pid_file=watchdog_pid_file,
+                    manual_flag_file=manual_flag,
+                    stop_file=stop_file,
+                    story_pid_file=story_pid_file,
+                    now_s=now.timestamp(),
+                )
+            self.assertEqual(view_dead["color"], "orange")
+            self.assertIn("窗口失焦", view_dead["text"])
 
             # Expired + auto stop -> orange
             old = _iso(now - timedelta(seconds=120))
@@ -161,6 +389,8 @@ class TestComputeView(unittest.TestCase):
                     watchdog_pid_file=watchdog_pid_file,
                     manual_flag_file=manual_flag,
                     stop_file=stop_file,
+                    story_pid_file=story_pid_file,
+                    auto_story_running=False,
                     now_s=now.timestamp(),
                 )
             self.assertEqual(view2["color"], "orange")
@@ -173,9 +403,70 @@ class TestComputeView(unittest.TestCase):
                     watchdog_pid_file=watchdog_pid_file,
                     manual_flag_file=manual_flag,
                     stop_file=stop_file,
+                    story_pid_file=story_pid_file,
                     now_s=now.timestamp(),
                 )
             self.assertEqual(view3, {"text": "已停止（人工）", "color": "red"})
+
+
+class TestComputeExStyle(unittest.TestCase):
+    def test_click_through_sets_transparent_bit(self):
+        out = hud.compute_ex_style(0, click_through=True)
+        self.assertTrue(out & hud.WS_EX_LAYERED)
+        self.assertTrue(out & hud.WS_EX_TOOLWINDOW)
+        self.assertTrue(out & hud.WS_EX_TRANSPARENT)
+
+    def test_solid_mode_clears_transparent_bit_and_preserves_others(self):
+        custom = 0x00000008  # e.g. WS_EX_TOPMOST
+        through = hud.compute_ex_style(custom, click_through=True)
+        self.assertTrue(through & hud.WS_EX_TRANSPARENT)
+        solid = hud.compute_ex_style(through, click_through=False)
+        self.assertTrue(solid & hud.WS_EX_LAYERED)
+        self.assertTrue(solid & hud.WS_EX_TOOLWINDOW)
+        self.assertTrue(solid & custom)
+        self.assertFalse(solid & hud.WS_EX_TRANSPARENT)
+
+
+class TestComputeResizedBounds(unittest.TestCase):
+    TB = (0, 1392, 2560, 48)
+
+    def test_right_edge_clamped_to_taskbar_right_and_width_limits(self):
+        # Dragging past taskbar right edge stops at tl + tw.
+        x, w = hud.compute_resized_bounds("right", 2200, 300, 500, self.TB)
+        self.assertEqual(x, 2200)
+        self.assertEqual(x + w, 2560)
+        # Dragging too narrow stops at HUD_WIDTH_MIN.
+        x2, w2 = hud.compute_resized_bounds("right", 1000, 300, -500, self.TB)
+        self.assertEqual((x2, w2), (1000, hud.HUD_WIDTH_MIN))
+        # Dragging too wide stops at HUD_WIDTH_MAX.
+        x3, w3 = hud.compute_resized_bounds("right", 500, 300, 999, self.TB)
+        self.assertEqual((x3, w3), (500, hud.HUD_WIDTH_MAX))
+
+    def test_left_edge_clamped_to_taskbar_left_and_anchors_right(self):
+        # Anchored right = 100 + 300 = 400; dragging left by 500 clamps x to 0, w to 400.
+        x, w = hud.compute_resized_bounds("left", 100, 300, -500, self.TB)
+        self.assertEqual((x, w), (0, 400))
+        self.assertEqual(x + w, 400)
+        # Dragging right past min width stops at HUD_WIDTH_MIN while keeping right edge anchored.
+        x2, w2 = hud.compute_resized_bounds("left", 500, 300, 500, self.TB)
+        self.assertEqual(w2, hud.HUD_WIDTH_MIN)
+        self.assertEqual(x2 + w2, 800)
+        # Dragging left past HUD_WIDTH_MAX stops at HUD_WIDTH_MAX.
+        x3, w3 = hud.compute_resized_bounds("left", 1000, 300, -900, self.TB)
+        self.assertEqual(w3, hud.HUD_WIDTH_MAX)
+        self.assertEqual(x3 + w3, 1300)
+
+    def test_body_move_clamped_inside_taskbar(self):
+        self.assertEqual(hud.compute_resized_bounds("body", 100, 400, -500, self.TB), (0, 400))
+        self.assertEqual(hud.compute_resized_bounds("body", 2000, 400, 900, self.TB), (2160, 400))
+        self.assertEqual(hud.compute_resized_bounds("body", 500, 400, 50, self.TB), (550, 400))
+
+    def test_negative_monitor_origin_and_missing_taskbar(self):
+        neg_tb = (-1920, 1032, 1920, 48)
+        x, w = hud.compute_resized_bounds("left", -1800, 300, -500, neg_tb)
+        self.assertEqual(x, -1920)
+        self.assertEqual(x + w, -1500)
+        self.assertEqual(hud.compute_resized_bounds("right", 100, 300, 200, None), (100, 500))
 
 
 class TestAnchorCli(unittest.TestCase):
@@ -192,9 +483,10 @@ class TestAnchorCli(unittest.TestCase):
             hud.build_arg_parser().parse_args(["--anchor", "left"])
 
 
-class TestClampText(unittest.TestCase):
+class TestClampAndFitText(unittest.TestCase):
     def test_short_text_unchanged(self):
         self.assertEqual(hud.clamp_text("自动剧情中 · step 13"), "自动剧情中 · step 13")
+        self.assertEqual(hud.truncate_hud_text("自动剧情中 · step 13"), "自动剧情中 · step 13")
 
     def test_long_text_truncated_with_ellipsis(self):
         out = hud.clamp_text("自动剧情中 · step 13 · " + "unstuck_peel(dir=R)" * 20, limit=64)
@@ -210,6 +502,143 @@ class TestClampText(unittest.TestCase):
             last_stop=None,
         )
         self.assertLessEqual(len(view["text"]), hud.HUD_TEXT_MAX_LEN)
+
+    def test_fit_hud_text_wide_compact_and_truncate(self):
+        measure = lambda t: len(t) * 10  # noqa: E731
+        full = "自动剧情中 · step 42 · click_skip_and_confirm"
+        self.assertEqual(hud.fit_hud_text(full, 600, measure, compact_text="跑图中 #42"), full)
+        self.assertEqual(hud.fit_hud_text(full, 120, measure, compact_text="跑图中 #42"), "跑图中 #42")
+        trunc = hud.fit_hud_text("abcdefghij", 55, measure)
+        self.assertLessEqual(measure(trunc), 55)
+        self.assertTrue(trunc.endswith("…"))
+        self.assertEqual(hud.fit_hud_text("abc", 0, measure), "")
+
+    def test_pick_hud_display_text_adapts_to_width(self):
+        measure = lambda t: len(t) * 10  # noqa: E731
+        view = {"text": "自动剧情中 · step 42 · nav_sprint", "color": "green"}
+        payload = {"state": "world", "step": 42, "action": "nav_sprint", "quest_title": "银河列车之旅"}
+        wide = hud.pick_hud_display_text(
+            view, 760, measure, state_payload=payload, watchdog_running=True, resume_count=2
+        )
+        self.assertIn("银河列车之旅", wide)
+        self.assertIn("恢复2次", wide)
+        narrow = hud.pick_hud_display_text(
+            view, 120, measure, state_payload=payload, watchdog_running=True
+        )
+        self.assertEqual(narrow, "跑图中 #42")
+
+    def test_compact_hud_text_variants(self):
+        self.assertEqual(
+            hud.format_compact_hud_text(
+                {"text": "自动剧情中 · step 42 · noop", "color": "green"},
+                state_payload={"step": 42},
+                watchdog_running=True,
+            ),
+            "跑图中 #42",
+        )
+        self.assertEqual(
+            hud.format_compact_hud_text(
+                {"text": "已自动停止：窗口失焦（监工恢复中）", "color": "orange"},
+                last_stop={"ok": False, "reason": "exception:PCBridgeError:target is not foreground"},
+                watchdog_running=True,
+            ),
+            "窗口失焦",
+        )
+        self.assertEqual(
+            hud.format_compact_hud_text(
+                {"text": "监工未运行", "color": "gray"},
+                watchdog_running=False,
+            ),
+            "未运行",
+        )
+
+
+class TestResizeEdgeConstant(unittest.TestCase):
+    def test_resize_edge_px_is_9(self):
+        self.assertEqual(hud.HUD_RESIZE_EDGE_PX, 9)
+
+
+class TestThrottledErrorLogger(unittest.TestCase):
+    def test_logs_once_per_interval_and_tracks_distinct_errors(self):
+        with tempfile.TemporaryDirectory() as td:
+            log_path = pathlib.Path(td) / "sub" / "story_hud.log"
+            logger = hud.ThrottledErrorLogger(log_path, interval_s=60.0)
+            self.assertTrue(logger.log("tick", ValueError("boom"), now_s=1700000100.0))
+            self.assertFalse(logger.log("tick", ValueError("boom"), now_s=1700000120.0))
+            self.assertTrue(logger.log("tick", RuntimeError("other"), now_s=1700000121.0))
+            self.assertTrue(logger.log("tick", ValueError("boom"), now_s=1700000161.0))
+            lines = log_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertIn("ValueError: boom", lines[0])
+            self.assertIn("RuntimeError: other", lines[1])
+
+
+class TestTooltipAndMenuHelpers(unittest.TestCase):
+    def test_format_tooltip_text_contains_full_details_and_hint(self):
+        tip = hud.format_tooltip_text(
+            view={"text": "自动剧情中 · step 42 · click_skip_and_confirm…", "color": "green"},
+            state_payload={
+                "state": "dialogue_skip",
+                "step": 42,
+                "action": "click_skip_and_confirm(1458,60->1162,760)",
+                "skip_clicks": 7,
+                "recoveries": 1,
+                "quest_title": "开拓者的黎明",
+            },
+            last_stop={
+                "reason": "exception:PCBridgeError:target is not foreground",
+                "timestamp": "2027-01-02T20:54:32+08:00",
+            },
+            watchdog_running=True,
+            resume_count=3,
+            auto_story_running=True,
+        )
+        self.assertIn("click_skip_and_confirm(1458,60->1162,760)", tip)
+        self.assertIn("步数: 42", tip)
+        self.assertIn("跳过: 7", tip)
+        self.assertIn("恢复: 1", tip)
+        self.assertIn("开拓者的黎明", tip)
+        self.assertIn("target is not foreground", tip)
+        self.assertIn("2027-01-02T20:54:32+08:00", tip)
+        self.assertIn("监工恢复计数: 3", tip)
+        self.assertIn("拖条身移动 · 拖左右边缘改宽 · 右键菜单", tip)
+
+    def test_read_watchdog_resume_count_from_state_and_log(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            state_file = root / "wd_state.json"
+            log_file = root / "pc_auto_story.log"
+            self.assertIsNone(hud.read_watchdog_resume_count(state_file=state_file, log_files=(log_file,)))
+
+            log_file.write_text(
+                "\n".join([
+                    json.dumps({"kind": "step", "step": 1}),
+                    json.dumps({"kind": "watchdog", "event": "auto_resume", "resume_count": 2}),
+                    json.dumps({"kind": "watchdog", "event": "auto_resume", "resume_count": 4}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(hud.read_watchdog_resume_count(state_file=state_file, log_files=(log_file,)), 4)
+
+            state_file.write_text(json.dumps({"resume_count": 6}), encoding="utf-8")
+            self.assertEqual(hud.read_watchdog_resume_count(state_file=state_file, log_files=(log_file,)), 6)
+
+    def test_resolve_open_target_fallbacks(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            log_f = root / "pc_auto_story.log"
+            wd_log = root / "story_watchdog.log"
+            stalls = root / "stalls"
+
+            self.assertEqual(hud.resolve_open_target("log", log_file=log_f, watchdog_log_file=wd_log, stall_dir=stalls), root)
+            wd_log.write_text("hi", encoding="utf-8")
+            self.assertEqual(hud.resolve_open_target("log", log_file=log_f, watchdog_log_file=wd_log, stall_dir=stalls), wd_log)
+            log_f.write_text("main", encoding="utf-8")
+            self.assertEqual(hud.resolve_open_target("log", log_file=log_f, watchdog_log_file=wd_log, stall_dir=stalls), log_f)
+
+            self.assertEqual(hud.resolve_open_target("stalls", log_file=log_f, watchdog_log_file=wd_log, stall_dir=stalls), root)
+            stalls.mkdir()
+            self.assertEqual(hud.resolve_open_target("stalls", log_file=log_f, watchdog_log_file=wd_log, stall_dir=stalls), stalls)
 
 
 class TestComputeHudPosition(unittest.TestCase):
@@ -315,7 +744,7 @@ class TestTaskbarLayout(unittest.TestCase):
 
     def test_default_x_falls_back_when_blank_too_narrow(self):
         rebar = (0, 1392, 1100, 48)
-        tray = (2000, 1392, 560, 48)  # blank = 900 < 420? no -> use 1100-wide blank for tiny width instead
+        tray = (2000, 1392, 560, 48)
         x_wide = hud.default_taskbar_x(taskbar_rect=self.TB, rebar_rect=rebar, tray_rect=tray, hud_w=1000)
         self.assertEqual(x_wide, (2560 - 1000) // 2)
 

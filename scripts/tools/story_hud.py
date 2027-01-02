@@ -17,14 +17,16 @@ Runs as a detached process (spawned by `story_ctl start` via a session-aware
 channel, or standalone: `python scripts/tools/story_hud.py`), refreshing every
 second from `cache/pc_bridge/story_state.json`:
 
-  - updated within 15s          -> green  自动剧情中 · step N · <action>
-  - expired + recent auto stop  -> orange 已自动停止：<reason>（监工恢复中）
-  - manual stop marker          -> red    已停止（人工）
-  - no state file / watchdog off-> gray   监工未运行
+  - updated within 15s (running) -> green  自动剧情中 · step N · <action>
+  - stopped / exception / stale  -> orange 已自动停止：<reason>（监工恢复中）
+                                    or red 已停止：<reason>（监工未运行时）
+  - manual stop marker           -> red    已停止（人工）
+  - no state file / watchdog off -> gray   监工未运行
 
 In the taskbar the strip is clickable/draggable (no WS_EX_TRANSPARENT); the
-fallback strip keeps click-through. Single line of short text (truncated with
-an ellipsis when too long). Colors: green/gray/orange/red as above.
+fallback strip keeps click-through. Text adapts to the actual strip width
+(full detail when wide, compact label when narrow). Hover shows a detailed
+tooltip; right-click opens a quick action menu.
 
 Single instance: guarded by the per-session named mutex `Local\\StoryHUD_Mutex`
 (see acquire_hud_mutex) — a second instance in the same session exits at once.
@@ -34,9 +36,14 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 import json
+import os
 import pathlib
+import re
+import subprocess
 import sys
+import threading
 import time
+import traceback
 from typing import Any, Callable
 
 TOOLS_DIR = pathlib.Path(__file__).resolve().parent
@@ -54,21 +61,50 @@ except Exception:
     pass
 
 DEFAULT_STATE_FILE = ROOT_DIR / "cache" / "pc_bridge" / "story_state.json"
+DEFAULT_STORY_PID_FILE = ROOT_DIR / "cache" / "pc_bridge" / "story_ctl.pid"
 DEFAULT_WATCHDOG_PID_FILE = ROOT_DIR / "cache" / "pc_bridge" / "story_watchdog.pid"
+DEFAULT_WATCHDOG_STATE_FILE = ROOT_DIR / "cache" / "pc_bridge" / "story_watchdog_state.json"
 DEFAULT_MANUAL_FLAG_FILE = ROOT_DIR / "cache" / "pc_bridge" / "manual_stop.flag"
 DEFAULT_STOP_FILE = ROOT_DIR / "cache" / "pc_bridge" / "last_stop.json"
 DEFAULT_LAYOUT_FILE = ROOT_DIR / "cache" / "pc_bridge" / "story_hud_layout.json"
+DEFAULT_LOG_FILE = ROOT_DIR / "cache" / "pc_bridge" / "story_hud.log"
+DEFAULT_AUTO_STORY_LOG_FILE = ROOT_DIR / "cache" / "pc_bridge" / "pc_auto_story.log"
+DEFAULT_WATCHDOG_LOG_FILE = ROOT_DIR / "cache" / "pc_bridge" / "story_watchdog.log"
+DEFAULT_STALL_DIR = ROOT_DIR / "cache" / "pc_bridge" / "stalls"
 
 HUD_FRESH_S = 15.0
+HUD_LAST_STOP_SKEW_S = 2.0
+HUD_ERROR_LOG_INTERVAL_S = 60.0
+HUD_TOOLTIP_DELAY_MS = 400
+HUD_TOOLTIP_HINT = "拖条身移动 · 拖左右边缘改宽 · 右键菜单"
+
+# Subtle, softer contrast palette tailored for dark Windows taskbar embedding.
 HUD_COLORS = {
+    "green": "#4ade80",
+    "orange": "#fb923c",
+    "red": "#f87171",
+    "gray": "#a1a1aa",
+}
+HUD_DOT_COLORS = {
     "green": "#22c55e",
     "orange": "#f97316",
     "red": "#ef4444",
-    "gray": "#9ca3af",
+    "gray": "#71717a",
 }
-HUD_BG = "#101014"
+HUD_BG = "#16161c"
+HUD_BORDER_IDLE = "#2a2a36"
+HUD_BORDER_DRAG = "#60a5fa"
+HUD_TOOLTIP_BG = "#1c1c24"
+HUD_TOOLTIP_FG = "#e4e4e7"
+HUD_TOOLTIP_BORDER = "#3f3f4e"
+HUD_MENU_BG = "#1c1c24"
+HUD_MENU_FG = "#e4e4e7"
+HUD_MENU_ACTIVE_BG = "#2f3347"
+HUD_MENU_ACTIVE_FG = "#ffffff"
+
 # Slim strip: embedded in the taskbar by default, ~30 px in the fallback mode.
-HUD_FONT = ("Microsoft YaHei UI", 12, "bold")
+HUD_FONT = ("Microsoft YaHei UI", 11, "bold")
+HUD_TOOLTIP_FONT = ("Microsoft YaHei UI", 9)
 HUD_TEXT_MAX_LEN = 64
 HUD_MUTEX_NAME = r"Local\StoryHUD_Mutex"
 DEFAULT_ANCHOR = "bottom"
@@ -80,7 +116,32 @@ REBAR_CLASS = "ReBarWindow32"
 HUD_WIDTH_MIN = 120
 HUD_WIDTH_MAX = 800
 HUD_WIDTH_DEFAULT = 420
-HUD_RESIZE_EDGE_PX = 6
+HUD_RESIZE_EDGE_PX = 9
+
+# Win32 extended window style constants (exposed for pure helper & tests).
+GWL_EXSTYLE = -20
+WS_EX_LAYERED = 0x00080000
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+
+_STOP_STATE_KEYWORDS = ("stop", "stopped", "stopping", "exception", "error", "failed", "crash", "exited")
+_STOP_ACTION_RE = re.compile(r"(?:^|[^a-z])(stop|stopped|stopping|exception|error|failed|crash|exited)(?:$|[^a-z])")
+_STOP_REASON_TOKENS = (
+    "stall-limit",
+    "ui-stuck-limit",
+    "max-steps",
+    "max-minutes",
+    "blocked-f-prompt",
+    "target is not foreground",
+    "manual_stop",
+    "manual-stop",
+    "empty/black/flat",
+    "unsupported aspect ratio",
+    "keyboardinterrupt",
+)
+_ERROR_REASON_RE = re.compile(
+    r"(exception|error|crash|failed|timeout|foreground|stall-limit|ui-stuck-limit|blocked-f-prompt|empty/black/flat|unsupported aspect ratio)"
+)
 
 
 def read_json_file(path: pathlib.Path | str) -> dict[str, Any] | None:
@@ -94,19 +155,28 @@ def read_json_file(path: pathlib.Path | str) -> dict[str, Any] | None:
         return None
 
 
-def _parse_updated_at(payload: dict[str, Any] | None) -> float | None:
+def _parse_timestamp(
+    payload: dict[str, Any] | None,
+    keys: tuple[str, ...] = ("updated_at", "timestamp", "stopped_at"),
+) -> float | None:
     if not isinstance(payload, dict):
         return None
-    ts = payload.get("updated_at")
-    if not isinstance(ts, str) or not ts.strip():
-        return None
-    text = ts.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        return datetime.fromisoformat(text).timestamp()
-    except ValueError:
-        return None
+    for key in keys:
+        ts = payload.get(key)
+        if not isinstance(ts, str) or not ts.strip():
+            continue
+        text = ts.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            return datetime.fromisoformat(text).timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_updated_at(payload: dict[str, Any] | None) -> float | None:
+    return _parse_timestamp(payload, keys=("updated_at",))
 
 
 def state_age_s(payload: dict[str, Any] | None, now_s: float | None = None) -> float | None:
@@ -125,6 +195,14 @@ def watchdog_alive(pid_file: pathlib.Path | str = DEFAULT_WATCHDOG_PID_FILE) -> 
     return bool(procs)
 
 
+def auto_story_alive(pid_file: pathlib.Path | str = DEFAULT_STORY_PID_FILE) -> bool | None:
+    """Return True/False when pid_file has a tracked PID, else None (unknown)."""
+    meta = ctl._read_pid_file(pathlib.Path(pid_file))
+    if isinstance(meta, dict) and isinstance(meta.get("pid"), int):
+        return bool(ctl._pid_alive(int(meta["pid"])))
+    return None
+
+
 def _short(text: Any, limit: int = 42) -> str:
     s = str(text or "").strip()
     return s if len(s) <= limit else s[: limit - 1] + "…"
@@ -136,6 +214,128 @@ def clamp_text(text: Any, limit: int = HUD_TEXT_MAX_LEN) -> str:
     return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
+def truncate_hud_text(text: Any, limit: int = HUD_TEXT_MAX_LEN) -> str:
+    """Backwards-compatible alias for `clamp_text`."""
+    return clamp_text(text, limit=limit)
+
+
+def format_stop_reason_short(reason: Any) -> str:
+    """Map verbose stop/exception reasons to short Chinese HUD labels."""
+    raw = " ".join(str(reason or "").split()).strip()
+    if not raw:
+        return "未知原因"
+    low = raw.lower()
+    if "target is not foreground" in low:
+        return "窗口失焦"
+    if "stall-limit" in low:
+        return "卡墙上限"
+    if "ui-stuck-limit" in low:
+        return "界面卡住"
+    if "max-steps" in low:
+        return "步数上限"
+    if "max-minutes" in low:
+        return "时长上限"
+    if "blocked-f-prompt" in low:
+        return "安全拦截"
+    if "manual_stop" in low or "manual-stop" in low:
+        return "人工停止"
+    if "empty/black/flat" in low:
+        return "PCBridgeError:画面异常" if "pcbridgeerror" in low else "画面异常"
+    if "unsupported aspect ratio" in low:
+        return "分辨率不符"
+    if "keyboardinterrupt" in low or "sigint" in low:
+        return "手动中断"
+    if low.startswith("exception:"):
+        cleaned = raw[len("exception:") :].strip()
+        return _short(cleaned or "异常退出", 30)
+    return _short(raw, 30)
+
+
+def _is_error_reason(text: Any) -> bool:
+    low = str(text or "").lower()
+    return bool(_ERROR_REASON_RE.search(low))
+
+
+def _is_stopped_state_payload(payload: dict[str, Any] | None) -> bool:
+    """True if story_state.json itself reports a stopped/error/exception status."""
+    if not isinstance(payload, dict):
+        return False
+    for key in ("status", "state"):
+        val = str(payload.get(key) or "").strip().lower()
+        if val and any(kw in val for kw in _STOP_STATE_KEYWORDS):
+            return True
+    for key in ("reason", "action"):
+        val = str(payload.get(key) or "").strip().lower()
+        if not val:
+            continue
+        if _STOP_ACTION_RE.search(val):
+            return True
+        if any(tok in val for tok in _STOP_REASON_TOKENS):
+            return True
+    return False
+
+
+def _last_stop_supersedes_state(
+    state_payload: dict[str, Any] | None,
+    last_stop: dict[str, Any] | None,
+    *,
+    skew_s: float = HUD_LAST_STOP_SKEW_S,
+) -> bool:
+    """True when last_stop.json timestamp is at/after story_state.json updated_at."""
+    if not isinstance(last_stop, dict):
+        return False
+    ts_stop = _parse_timestamp(last_stop, keys=("timestamp", "updated_at", "stopped_at"))
+    ts_state = _parse_timestamp(state_payload, keys=("updated_at", "timestamp"))
+    if ts_stop is None or ts_state is None:
+        return False
+    return ts_stop >= ts_state - float(skew_s)
+
+
+def _pick_stop_reason(
+    state_payload: dict[str, Any] | None,
+    last_stop: dict[str, Any] | None,
+    *,
+    prefer_last_stop: bool,
+) -> tuple[str, bool]:
+    """Return (raw_reason, is_clean_ok) for a stopped view."""
+    payload_action = ""
+    if isinstance(state_payload, dict):
+        generic_vals = ("", "stop", "stopped", "stopping", "noop")
+        for key in ("reason", "action", "status", "state"):
+            cand = str(state_payload.get(key) or "").strip()
+            if cand and cand.lower() not in generic_vals:
+                payload_action = cand
+                break
+        if not payload_action:
+            payload_action = str(
+                state_payload.get("reason")
+                or state_payload.get("action")
+                or state_payload.get("status")
+                or state_payload.get("state")
+                or ""
+            ).strip()
+    stop_reason = ""
+    has_stop_ok = False
+    stop_ok = True
+    if isinstance(last_stop, dict):
+        stop_reason = str(last_stop.get("reason") or "").strip()
+        if "ok" in last_stop:
+            has_stop_ok = True
+            stop_ok = bool(last_stop.get("ok"))
+
+    generic_payload = payload_action.lower() in ("", "stop", "stopped", "stopping", "exception", "error", "noop")
+    if stop_reason and (prefer_last_stop or generic_payload):
+        is_ok = stop_ok if has_stop_ok else not _is_error_reason(stop_reason)
+        return stop_reason, is_ok
+
+    raw = payload_action or stop_reason or "未知原因"
+    if has_stop_ok and (prefer_last_stop or not payload_action or generic_payload):
+        is_ok = stop_ok
+    else:
+        is_ok = not _is_error_reason(raw)
+    return raw, is_ok
+
+
 def resolve_hud_view(
     *,
     state_payload: dict[str, Any] | None,
@@ -144,20 +344,46 @@ def resolve_hud_view(
     watchdog_running: bool,
     last_stop: dict[str, Any] | None,
     fresh_s: float = HUD_FRESH_S,
+    auto_story_running: bool | None = None,
 ) -> dict[str, str]:
     """Pure HUD state mapping: returns {"text", "color"}."""
-    if state_payload is not None and state_age_s_value is not None and state_age_s_value <= fresh_s:
+    if manual_stop:
+        return {"text": clamp_text("已停止（人工）"), "color": "red"}
+
+    is_fresh = state_payload is not None and state_age_s_value is not None and state_age_s_value <= fresh_s
+    payload_stopped = _is_stopped_state_payload(state_payload)
+    stop_supersedes = _last_stop_supersedes_state(state_payload, last_stop)
+
+    if is_fresh:
+        stopped_now = payload_stopped or (auto_story_running is False) or (stop_supersedes and auto_story_running is not True)
+        if stopped_now:
+            raw_reason, is_ok = _pick_stop_reason(
+                state_payload,
+                last_stop,
+                prefer_last_stop=stop_supersedes or not payload_stopped,
+            )
+            short_reason = format_stop_reason_short(raw_reason)
+            if is_ok:
+                return {"text": clamp_text(f"已停止：{short_reason}"), "color": "gray"}
+            if watchdog_running:
+                return {"text": clamp_text(f"已自动停止：{short_reason}（监工恢复中）"), "color": "orange"}
+            return {"text": clamp_text(f"已停止：{short_reason}"), "color": "red"}
+
         step = state_payload.get("step")
         step_lbl = str(step) if isinstance(step, (int, float)) else "-"
         action = _short(state_payload.get("action"))
         return {"text": clamp_text(f"自动剧情中 · step {step_lbl} · {action}"), "color": "green"}
-    if manual_stop:
-        return {"text": clamp_text("已停止（人工）"), "color": "red"}
+
     if state_payload is None or not watchdog_running:
         return {"text": clamp_text("监工未运行"), "color": "gray"}
     if isinstance(last_stop, dict) and not last_stop.get("ok", True):
-        reason = _short(last_stop.get("reason") or "未知原因", 30)
+        reason = format_stop_reason_short(last_stop.get("reason") or "未知原因")
         return {"text": clamp_text(f"已自动停止：{reason}（监工恢复中）"), "color": "orange"}
+    if payload_stopped:
+        raw_reason, is_ok = _pick_stop_reason(state_payload, last_stop, prefer_last_stop=False)
+        if not is_ok and raw_reason.lower() not in ("noop", "stopped", "stop"):
+            short_reason = format_stop_reason_short(raw_reason)
+            return {"text": clamp_text(f"已自动停止：{short_reason}（监工恢复中）"), "color": "orange"}
     return {"text": clamp_text("已停止"), "color": "gray"}
 
 
@@ -167,17 +393,371 @@ def compute_view(
     watchdog_pid_file: pathlib.Path | str = DEFAULT_WATCHDOG_PID_FILE,
     manual_flag_file: pathlib.Path | str = DEFAULT_MANUAL_FLAG_FILE,
     stop_file: pathlib.Path | str = DEFAULT_STOP_FILE,
+    story_pid_file: pathlib.Path | str = DEFAULT_STORY_PID_FILE,
     now_s: float | None = None,
+    auto_story_running: bool | None = None,
 ) -> dict[str, str]:
     state_payload = read_json_file(state_file)
     age = state_age_s(state_payload, now_s=now_s)
+    running = auto_story_alive(story_pid_file) if auto_story_running is None else auto_story_running
     return resolve_hud_view(
         state_payload=state_payload,
         state_age_s_value=age,
         manual_stop=ctl.read_manual_stop_flag(manual_flag_file) is not None,
         watchdog_running=watchdog_alive(watchdog_pid_file),
         last_stop=ctl.read_last_stop(stop_file),
+        auto_story_running=running,
     )
+
+
+# --- Dynamic width-aware text fitting ---
+
+
+def fit_hud_text(
+    text: Any,
+    max_px: int,
+    measure_fn: Callable[[str], int],
+    *,
+    compact_text: str | None = None,
+) -> str:
+    """Fit text into `max_px` pixels using `measure_fn`.
+
+    If `text` fits, return it verbatim. Otherwise, if `compact_text` is
+    provided and fits, return `compact_text`; else binary-search the longest
+    ellipsis-terminated prefix (of `compact_text` when provided, else `text`)
+    that fits within `max_px`.
+    """
+    s = str(text or "").strip()
+    budget = max(0, int(max_px))
+    if not s:
+        return ""
+    if budget == 0:
+        return ""
+    if measure_fn(s) <= budget:
+        return s
+
+    compact = str(compact_text).strip() if compact_text is not None else ""
+    if compact and measure_fn(compact) <= budget:
+        return compact
+
+    target = compact if compact else s
+    ellipsis = "…"
+    if measure_fn(ellipsis) > budget:
+        return ""
+
+    lo, hi = 0, len(target)
+    best = ellipsis
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = target[:mid].rstrip() + ellipsis if mid < len(target) else target
+        if measure_fn(candidate) <= budget:
+            best = candidate
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def format_compact_hud_text(
+    view: dict[str, str],
+    *,
+    state_payload: dict[str, Any] | None = None,
+    last_stop: dict[str, Any] | None = None,
+    manual_stop: bool = False,
+    watchdog_running: bool = False,
+) -> str:
+    """Very short label for narrow (120-200px) taskbar strips."""
+    color = view.get("color", "gray")
+    if manual_stop or (color == "red" and "人工" in view.get("text", "")):
+        return "人工停止"
+    if color == "green":
+        step = state_payload.get("step") if isinstance(state_payload, dict) else None
+        step_lbl = str(step) if isinstance(step, (int, float)) else "-"
+        return f"跑图中 #{step_lbl}"
+    if color in ("orange", "red"):
+        raw_reason, _is_ok = _pick_stop_reason(state_payload, last_stop, prefer_last_stop=True)
+        if raw_reason and raw_reason != "未知原因":
+            return _short(format_stop_reason_short(raw_reason), 10)
+        return "已停止"
+    if not watchdog_running or "监工未运行" in view.get("text", ""):
+        return "未运行"
+    return "已停止"
+
+
+def build_hud_text_variants(
+    view: dict[str, str],
+    *,
+    state_payload: dict[str, Any] | None = None,
+    last_stop: dict[str, Any] | None = None,
+    manual_stop: bool = False,
+    watchdog_running: bool = False,
+    resume_count: int | None = None,
+) -> tuple[str, str, str]:
+    """Return (wide_text, standard_text, compact_text) for adaptive rendering."""
+    standard = str(view.get("text") or "").strip()
+    compact = format_compact_hud_text(
+        view,
+        state_payload=state_payload,
+        last_stop=last_stop,
+        manual_stop=manual_stop,
+        watchdog_running=watchdog_running,
+    )
+    color = view.get("color", "gray")
+    if color == "green" and isinstance(state_payload, dict):
+        step = state_payload.get("step")
+        step_lbl = str(step) if isinstance(step, (int, float)) else "-"
+        action = str(state_payload.get("action") or "").strip()
+        parts = [f"自动剧情中 · step {step_lbl}"]
+        if action:
+            parts.append(action)
+        quest = str(state_payload.get("quest_title") or "").strip()
+        if quest:
+            parts.append(quest)
+        if isinstance(resume_count, int) and resume_count > 0:
+            parts.append(f"恢复{resume_count}次")
+        wide = " · ".join(parts)
+        return wide, standard, compact
+    if color in ("orange", "red") and not manual_stop:
+        raw_reason, _is_ok = _pick_stop_reason(state_payload, last_stop, prefer_last_stop=True)
+        short_reason = format_stop_reason_short(raw_reason)
+        if color == "orange":
+            wide = f"已自动停止：{short_reason}（监工恢复中）"
+        else:
+            wide = f"已停止：{short_reason}"
+        if isinstance(last_stop, dict) and last_stop.get("timestamp"):
+            ts_txt = str(last_stop["timestamp"]).strip()
+            if "T" in ts_txt:
+                ts_txt = ts_txt.split("T", 1)[1][:8]
+            wide = f"{wide} · {ts_txt}"
+        return wide, standard, compact
+    return standard, standard, compact
+
+
+def pick_hud_display_text(
+    view: dict[str, str],
+    max_px: int,
+    measure_fn: Callable[[str], int],
+    *,
+    state_payload: dict[str, Any] | None = None,
+    last_stop: dict[str, Any] | None = None,
+    manual_stop: bool = False,
+    watchdog_running: bool = False,
+    resume_count: int | None = None,
+) -> str:
+    """Choose the richest text variant that fits cleanly inside `max_px`."""
+    wide, standard, compact = build_hud_text_variants(
+        view,
+        state_payload=state_payload,
+        last_stop=last_stop,
+        manual_stop=manual_stop,
+        watchdog_running=watchdog_running,
+        resume_count=resume_count,
+    )
+    budget = max(0, int(max_px))
+    if wide and measure_fn(wide) <= budget:
+        return wide
+    if standard and measure_fn(standard) <= budget:
+        return standard
+    if budget >= 190:
+        return fit_hud_text(standard or wide, budget, measure_fn)
+    return fit_hud_text(standard or wide, budget, measure_fn, compact_text=compact)
+
+
+# --- Tooltip & menu helpers ---
+
+
+def read_watchdog_resume_count(
+    state_file: pathlib.Path | str = DEFAULT_WATCHDOG_STATE_FILE,
+    log_files: tuple[pathlib.Path | str, ...] = (DEFAULT_AUTO_STORY_LOG_FILE, DEFAULT_WATCHDOG_LOG_FILE),
+) -> int | None:
+    """Read latest watchdog recovery count from state JSON or recent log tail."""
+    meta = read_json_file(state_file)
+    if isinstance(meta, dict):
+        for key in ("resume_count", "recoveries"):
+            val = meta.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                return val
+
+    for lf in log_files:
+        p = pathlib.Path(lf)
+        if not p.is_file():
+            continue
+        try:
+            with p.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                read_len = min(size, 65536)
+                fh.seek(max(0, size - read_len))
+                chunk = fh.read().decode("utf-8", errors="ignore")
+        except Exception:
+            continue
+        for line in reversed(chunk.splitlines()):
+            line = line.strip()
+            if not line.startswith("{") or '"watchdog"' not in line or '"auto_resume"' not in line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            if (
+                isinstance(rec, dict)
+                and rec.get("kind") == "watchdog"
+                and rec.get("event") == "auto_resume"
+                and isinstance(rec.get("resume_count"), int)
+                and not isinstance(rec.get("resume_count"), bool)
+            ):
+                return int(rec["resume_count"])
+    return None
+
+
+def format_tooltip_text(
+    *,
+    view: dict[str, str],
+    state_payload: dict[str, Any] | None = None,
+    last_stop: dict[str, Any] | None = None,
+    watchdog_running: bool = False,
+    resume_count: int | None = None,
+    manual_stop: bool = False,
+    auto_story_running: bool | None = None,
+) -> str:
+    """Pure formatter for the full, untruncated hover tooltip."""
+    lines: list[str] = []
+    status_line = str(view.get("text") or "").strip() or "未知状态"
+    if isinstance(state_payload, dict):
+        st_name = str(state_payload.get("state") or state_payload.get("status") or "").strip()
+        action = str(state_payload.get("action") or "").strip()
+        if st_name or action:
+            detail_parts = []
+            if st_name:
+                detail_parts.append(f"状态: {st_name}")
+            if action:
+                detail_parts.append(f"动作: {action}")
+            lines.append(status_line)
+            lines.append(" · ".join(detail_parts))
+        else:
+            lines.append(status_line)
+    else:
+        lines.append(status_line)
+
+    # Counters (prefer state_payload, fall back to last_stop).
+    step = state_payload.get("step") if isinstance(state_payload, dict) else None
+    if step is None and isinstance(last_stop, dict):
+        step = last_stop.get("steps_run")
+    skips = state_payload.get("skip_clicks") if isinstance(state_payload, dict) else None
+    if skips is None and isinstance(last_stop, dict):
+        skips = last_stop.get("skip_clicks")
+    recoveries = state_payload.get("recoveries") if isinstance(state_payload, dict) else None
+    if recoveries is None and isinstance(last_stop, dict):
+        recoveries = last_stop.get("recoveries")
+    counter_parts = [
+        f"步数: {step if step is not None else '-'}",
+        f"跳过: {skips if skips is not None else '-'}",
+        f"恢复: {recoveries if recoveries is not None else '-'}",
+    ]
+    if auto_story_running is not None:
+        counter_parts.append(f"主进程: {'运行中' if auto_story_running else '未运行'}")
+    lines.append(" · ".join(counter_parts))
+
+    quest = None
+    if isinstance(state_payload, dict) and state_payload.get("quest_title"):
+        quest = str(state_payload["quest_title"]).strip()
+    elif isinstance(last_stop, dict) and last_stop.get("quest_title"):
+        quest = str(last_stop["quest_title"]).strip()
+    if quest:
+        lines.append(f"任务: {quest}")
+
+    if isinstance(last_stop, dict) and (last_stop.get("reason") or last_stop.get("timestamp")):
+        reason = str(last_stop.get("reason") or "").strip()
+        ts = str(last_stop.get("timestamp") or "").strip()
+        stop_parts = []
+        if reason:
+            stop_parts.append(reason)
+        if ts:
+            stop_parts.append(ts)
+        lines.append(f"最近停机: {' @ '.join(stop_parts)}")
+
+    wd_status = "运行中" if watchdog_running else "未运行"
+    if manual_stop:
+        wd_status += "（人工停止标志存在）"
+    if isinstance(resume_count, int) and not isinstance(resume_count, bool):
+        wd_status += f" · 监工恢复计数: {resume_count}"
+    lines.append(f"监工: {wd_status}")
+
+    lines.append(HUD_TOOLTIP_HINT)
+    return "\n".join(lines)
+
+
+def resolve_open_target(
+    kind: str,
+    *,
+    log_file: pathlib.Path | str = DEFAULT_AUTO_STORY_LOG_FILE,
+    watchdog_log_file: pathlib.Path | str = DEFAULT_WATCHDOG_LOG_FILE,
+    stall_dir: pathlib.Path | str = DEFAULT_STALL_DIR,
+) -> pathlib.Path:
+    """Resolve existing file/dir path to open from the HUD context menu."""
+    log_p = pathlib.Path(log_file)
+    wd_log_p = pathlib.Path(watchdog_log_file)
+    stall_p = pathlib.Path(stall_dir)
+    if kind == "log":
+        if log_p.is_file():
+            return log_p
+        if wd_log_p.is_file():
+            return wd_log_p
+        return log_p.parent
+    if kind == "stalls":
+        if stall_p.is_dir():
+            return stall_p
+        return stall_p.parent
+    return log_p.parent
+
+
+def _open_path_in_os(path: pathlib.Path) -> None:
+    """Best-effort open a file or directory using the OS default handler."""
+    target = path if path.exists() else path.parent
+    if os.name == "nt":
+        os.startfile(str(target))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(target)])
+    else:
+        subprocess.Popen(["xdg-open", str(target)])
+
+
+# --- Rate-limited exception logger ---
+
+
+class ThrottledErrorLogger:
+    """Append HUD exceptions to a log file, rate-limited per unique error key."""
+
+    def __init__(
+        self,
+        log_path: pathlib.Path | str = DEFAULT_LOG_FILE,
+        *,
+        interval_s: float = HUD_ERROR_LOG_INTERVAL_S,
+    ) -> None:
+        self.log_path = pathlib.Path(log_path)
+        self.interval_s = float(interval_s)
+        self._last_logged: dict[str, float] = {}
+
+    def log(self, context: str, exc: BaseException, *, now_s: float | None = None) -> bool:
+        now = time.time() if now_s is None else float(now_s)
+        key = f"{context}:{type(exc).__name__}:{str(exc)[:120]}"
+        last = self._last_logged.get(key)
+        if last is not None and (now - last) < self.interval_s:
+            return False
+        self._last_logged[key] = now
+        try:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                ts = datetime.fromtimestamp(now).astimezone().isoformat(timespec="seconds")
+            except (OSError, OverflowError, ValueError):
+                ts = f"{now:.1f}"
+            tb = "".join(traceback.format_exception_only(type(exc), exc)).strip()
+            line = f"[{ts}] [{context}] {tb}\n"
+            with self.log_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+            return True
+        except Exception:
+            return False
 
 
 # --- Win32 helpers (best-effort; only used inside the tkinter UI process) ---
@@ -230,29 +810,34 @@ def screen_size() -> tuple[int, int] | None:
         return None
 
 
+def compute_ex_style(style: int, *, click_through: bool) -> int:
+    """Pure Win32 extended-style calculation for solid vs click-through modes.
+
+    Always sets WS_EX_LAYERED | WS_EX_TOOLWINDOW. Adds WS_EX_TRANSPARENT when
+    `click_through=True`, and explicitly clears it when `click_through=False`
+    so switching back to solid mode restores dragging.
+    """
+    base = int(style) | WS_EX_LAYERED | WS_EX_TOOLWINDOW
+    if click_through:
+        return base | WS_EX_TRANSPARENT
+    return base & ~WS_EX_TRANSPARENT
+
+
 def _set_click_through(hwnd: int, *, click_through: bool = True) -> bool:
     """Apply WS_EX_LAYERED|WS_EX_TOOLWINDOW (+WS_EX_TRANSPARENT when click_through).
 
     The taskbar-embedded mode passes click_through=False so the strip can be
     dragged; the fallback strip keeps the pass-through overlay behavior.
     """
-    import ctypes
-
     user32 = _user32()
     if user32 is None or not hwnd:
         return False
-    GWL_EXSTYLE = -20
-    WS_EX_LAYERED = 0x00080000
-    WS_EX_TRANSPARENT = 0x00000020
-    WS_EX_TOOLWINDOW = 0x00000080
     get_long = getattr(user32, "GetWindowLongPtrW", None) or user32.GetWindowLongW
     set_long = getattr(user32, "SetWindowLongPtrW", None) or user32.SetWindowLongW
     try:
-        style = get_long(hwnd, GWL_EXSTYLE)
-        extra = WS_EX_LAYERED | WS_EX_TOOLWINDOW
-        if click_through:
-            extra |= WS_EX_TRANSPARENT
-        set_long(hwnd, GWL_EXSTYLE, style | extra)
+        style = int(get_long(hwnd, GWL_EXSTYLE))
+        new_style = compute_ex_style(style, click_through=click_through)
+        set_long(hwnd, GWL_EXSTYLE, new_style)
         return True
     except Exception:
         return False
@@ -475,6 +1060,56 @@ def clamp_taskbar_x(x: Any, taskbar_rect: tuple[int, int, int, int], hud_w: int)
     return max(tl, min(tl + max(0, tw - max(1, int(hud_w))), value))
 
 
+def compute_resized_bounds(
+    edge: str,
+    orig_x: int,
+    orig_w: int,
+    dx: int,
+    taskbar_rect: tuple[int, int, int, int] | None,
+) -> tuple[int, int]:
+    """Pure drag/resize calculation clamped to width limits and taskbar bounds.
+
+    Returns (new_x, new_w). When `taskbar_rect` is given, guarantees
+    `tl <= new_x` and `new_x + new_w <= tl + tw`, with width clamped to
+    `[HUD_WIDTH_MIN, HUD_WIDTH_MAX]` (or `tw` if the taskbar itself is narrower).
+    """
+    orig_x = int(orig_x)
+    orig_w = int(orig_w)
+    dx = int(dx)
+
+    if edge == "right":
+        if taskbar_rect is None:
+            return orig_x, clamp_hud_width(orig_w + dx)
+        tl, _tt, tw, _th = taskbar_rect
+        tr = tl + max(1, tw)
+        min_w = min(HUD_WIDTH_MIN, max(1, tw))
+        x = max(tl, min(tr - min_w, orig_x))
+        max_w = min(HUD_WIDTH_MAX, tr - x)
+        new_w = max(min(min_w, max_w), min(max_w, orig_w + dx))
+        return x, new_w
+
+    if edge == "left":
+        if taskbar_rect is None:
+            new_w = clamp_hud_width(orig_w - dx)
+            return orig_x + (orig_w - new_w), new_w
+        tl, _tt, tw, _th = taskbar_rect
+        tr = tl + max(1, tw)
+        min_w = min(HUD_WIDTH_MIN, max(1, tw))
+        orig_right = max(tl + min_w, min(tr, orig_x + orig_w))
+        max_w = min(HUD_WIDTH_MAX, orig_right - tl)
+        new_w = max(min(min_w, max_w), min(max_w, orig_w - dx))
+        new_x = orig_right - new_w
+        return new_x, new_w
+
+    # edge == "body" (move horizontally)
+    w = clamp_hud_width(orig_w)
+    if taskbar_rect is None:
+        return orig_x + dx, w
+    tl, _tt, tw, _th = taskbar_rect
+    w = min(w, max(1, tw))
+    return clamp_taskbar_x(orig_x + dx, taskbar_rect, w), w
+
+
 def default_taskbar_x(
     *,
     taskbar_rect: tuple[int, int, int, int],
@@ -536,7 +1171,14 @@ def save_hud_layout(path: pathlib.Path | str, *, x: int, width: int) -> bool:
         return False
 
 
-def build_and_run(*, refresh_s: float = 1.0, alpha: float = 0.85, anchor: str = DEFAULT_ANCHOR, layout_file: pathlib.Path | str = DEFAULT_LAYOUT_FILE) -> None:  # pragma: no cover - GUI loop
+def build_and_run(
+    *,
+    refresh_s: float = 1.0,
+    alpha: float = 0.88,
+    anchor: str = DEFAULT_ANCHOR,
+    layout_file: pathlib.Path | str = DEFAULT_LAYOUT_FILE,
+    log_file: pathlib.Path | str = DEFAULT_LOG_FILE,
+) -> None:  # pragma: no cover - GUI loop
     """Create the strip and run the 1s refresh loop (never returns).
 
     Taskbar mode (Shell_TrayWnd found): embedded in the taskbar, height =
@@ -546,7 +1188,9 @@ def build_and_run(*, refresh_s: float = 1.0, alpha: float = 0.85, anchor: str = 
     (`--anchor top`).
     """
     import tkinter as tk
+    import tkinter.font as tkfont
 
+    err_logger = ThrottledErrorLogger(log_file, interval_s=HUD_ERROR_LOG_INTERVAL_S)
     layout = load_hud_layout(layout_file) or {}
     root = tk.Tk()
     root.overrideredirect(True)
@@ -557,16 +1201,36 @@ def build_and_run(*, refresh_s: float = 1.0, alpha: float = 0.85, anchor: str = 
         pass
     root.configure(bg=HUD_BG)
 
-    label = tk.Label(
+    hud_font = tkfont.Font(root=root, family=HUD_FONT[0], size=HUD_FONT[1], weight=HUD_FONT[2])
+
+    container = tk.Frame(
         root,
+        bg=HUD_BG,
+        highlightthickness=1,
+        highlightbackground=HUD_BORDER_IDLE,
+        highlightcolor=HUD_BORDER_IDLE,
+        bd=0,
+    )
+    container.pack(fill="both", expand=True)
+
+    status_bar = tk.Frame(container, bg=HUD_DOT_COLORS["gray"], width=4, bd=0)
+    status_bar.pack(side="left", fill="y")
+
+    dot_canvas = tk.Canvas(container, width=14, height=14, bg=HUD_BG, highlightthickness=0, bd=0)
+    dot_canvas.pack(side="left", padx=(6, 0))
+    dot_oval = dot_canvas.create_oval(3, 3, 11, 11, fill=HUD_DOT_COLORS["gray"], outline="")
+
+    label = tk.Label(
+        container,
         text="监工启动中…",
-        font=HUD_FONT,
+        font=hud_font,
         fg=HUD_COLORS["gray"],
         bg=HUD_BG,
-        padx=10,
-        pady=4,
+        anchor="w",
+        padx=6,
+        pady=2,
     )
-    label.pack(fill="both", expand=True)
+    label.pack(side="left", fill="both", expand=True)
 
     root.update_idletasks()
 
@@ -579,8 +1243,52 @@ def build_and_run(*, refresh_s: float = 1.0, alpha: float = 0.85, anchor: str = 
         "orig_w": 0,
         "x": layout.get("x"),
         "w": layout.get("width"),
+        "menu_open": False,
+        "tooltip_after": None,
+        "tooltip_win": None,
+        "view": {"text": "监工启动中…", "color": "gray"},
+        "state_payload": None,
+        "last_stop": None,
+        "manual_stop": False,
+        "watchdog_running": False,
+        "auto_story_running": None,
+        "resume_count": None,
     }
     hwnd0 = root.winfo_id()
+
+    def _set_border(color: str) -> None:
+        try:
+            container.configure(highlightbackground=color, highlightcolor=color)
+        except Exception:
+            pass
+
+    def _measure_px(text: str) -> int:
+        try:
+            return int(hud_font.measure(text))
+        except Exception:
+            return len(text) * 12
+
+    def _update_label_text(width_px: int | None = None) -> None:
+        w = int(width_px) if width_px is not None else int(st["w"] or root.winfo_width() or HUD_WIDTH_DEFAULT)
+        # Reserve space for borders (2) + accent bar (4) + dot (20) + label padding (14).
+        avail_px = max(24, w - 40)
+        view = st["view"]
+        color_key = view.get("color", "gray")
+        text_fg = HUD_COLORS.get(color_key, HUD_COLORS["gray"])
+        dot_fg = HUD_DOT_COLORS.get(color_key, HUD_DOT_COLORS["gray"])
+        shown = pick_hud_display_text(
+            view,
+            avail_px,
+            _measure_px,
+            state_payload=st["state_payload"],
+            last_stop=st["last_stop"],
+            manual_stop=bool(st["manual_stop"]),
+            watchdog_running=bool(st["watchdog_running"]),
+            resume_count=st["resume_count"],
+        )
+        label.configure(text=shown, fg=text_fg)
+        status_bar.configure(bg=dot_fg)
+        dot_canvas.itemconfigure(dot_oval, fill=dot_fg)
 
     def sync_style(desired: str) -> None:
         if st["style"] == desired:
@@ -594,8 +1302,8 @@ def build_and_run(*, refresh_s: float = 1.0, alpha: float = 0.85, anchor: str = 
             if user32 is not None:
                 parent = user32.GetParent(hwnd0)
                 _set_click_through(parent or hwnd0, click_through=click_through)
-        except Exception:
-            pass
+        except Exception as exc:
+            err_logger.log("apply_style", exc)
 
     def place_taskbar(tb: tuple[int, int, int, int]) -> None:
         tl, tt, tw, th = tb
@@ -622,18 +1330,210 @@ def build_and_run(*, refresh_s: float = 1.0, alpha: float = 0.85, anchor: str = 
         )
         root.geometry(f"{w}x{h}+{max(0, pos[0])}+{max(0, pos[1])}")
 
+    # --- Tooltip ---
+
+    def hide_tooltip(_e=None) -> None:
+        after_id = st.get("tooltip_after")
+        if after_id is not None:
+            st["tooltip_after"] = None
+            try:
+                root.after_cancel(after_id)
+            except Exception:
+                pass
+        win = st.get("tooltip_win")
+        if win is not None:
+            st["tooltip_win"] = None
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+    def show_tooltip() -> None:
+        st["tooltip_after"] = None
+        if st["dragging"] or st["menu_open"]:
+            return
+        try:
+            body = format_tooltip_text(
+                view=st["view"],
+                state_payload=st["state_payload"],
+                last_stop=st["last_stop"],
+                watchdog_running=bool(st["watchdog_running"]),
+                resume_count=st["resume_count"],
+                manual_stop=bool(st["manual_stop"]),
+                auto_story_running=st["auto_story_running"],
+            )
+            win = tk.Toplevel(root)
+            win.overrideredirect(True)
+            win.attributes("-topmost", True)
+            win.configure(bg=HUD_TOOLTIP_BORDER)
+            lbl = tk.Label(
+                win,
+                text=body,
+                justify="left",
+                anchor="w",
+                font=HUD_TOOLTIP_FONT,
+                bg=HUD_TOOLTIP_BG,
+                fg=HUD_TOOLTIP_FG,
+                padx=10,
+                pady=7,
+            )
+            lbl.pack(padx=1, pady=1)
+            win.update_idletasks()
+            tw = win.winfo_reqwidth()
+            th = win.winfo_reqheight()
+            rx = root.winfo_rootx()
+            ry = root.winfo_rooty()
+            rw = root.winfo_width()
+            scr = screen_size()
+            x = rx + max(0, (rw - tw) // 2)
+            if scr is not None:
+                x = max(4, min(scr[0] - tw - 4, x))
+            y = ry - th - 6
+            if y < 4:
+                y = ry + root.winfo_height() + 6
+            win.geometry(f"+{x}+{y}")
+            st["tooltip_win"] = win
+        except Exception as exc:
+            err_logger.log("show_tooltip", exc)
+
+    def schedule_tooltip(_e=None) -> None:
+        if st["dragging"] or st["menu_open"]:
+            return
+        if st.get("tooltip_win") is not None or st.get("tooltip_after") is not None:
+            return
+        try:
+            st["tooltip_after"] = root.after(HUD_TOOLTIP_DELAY_MS, show_tooltip)
+        except Exception:
+            pass
+
+    # --- Context menu actions ---
+
+    def _run_bg(name: str, fn: Callable[[], Any]) -> None:
+        def worker() -> None:
+            try:
+                fn()
+            except Exception as exc:
+                err_logger.log(name, exc)
+            finally:
+                try:
+                    root.after(150, tick_once_refresh)
+                except Exception:
+                    pass
+
+        threading.Thread(target=worker, daemon=True, name=f"story_hud_{name}").start()
+
+    def menu_stop_manual() -> None:
+        def action() -> None:
+            ctl.write_manual_stop_flag(DEFAULT_MANUAL_FLAG_FILE, source="story_hud_menu")
+            # Keep the HUD process and StoryHUD scheduled task alive!
+            ctl.stop_auto_story(
+                hud_process_lister=lambda: [],
+                schtasks_cleanup_fn=lambda: {"ok": True, "skipped": "hud_menu"},
+            )
+
+        _run_bg("menu_stop_manual", action)
+
+    def menu_start_resume() -> None:
+        def action() -> None:
+            ctl.clear_manual_stop_flag(DEFAULT_MANUAL_FLAG_FILE)
+            ctl.start_auto_story(start_hud=False, start_watchdog=True)
+
+        _run_bg("menu_start_resume", action)
+
+    def menu_open_log() -> None:
+        try:
+            _open_path_in_os(resolve_open_target("log"))
+        except Exception as exc:
+            err_logger.log("menu_open_log", exc)
+
+    def menu_open_stalls() -> None:
+        try:
+            _open_path_in_os(resolve_open_target("stalls"))
+        except Exception as exc:
+            err_logger.log("menu_open_stalls", exc)
+
+    def menu_reset_center() -> None:
+        try:
+            tb = find_taskbar_rect()
+            st["w"] = HUD_WIDTH_DEFAULT
+            if tb is not None:
+                rebar, tray = find_taskbar_child_rects()
+                st["x"] = default_taskbar_x(
+                    taskbar_rect=tb, rebar_rect=rebar, tray_rect=tray, hud_w=HUD_WIDTH_DEFAULT
+                )
+                place_taskbar(tb)
+                save_hud_layout(layout_file, x=int(st["x"]), width=int(st["w"]))
+                _update_label_text(int(st["w"]))
+            else:
+                st["x"] = None
+                place_fallback()
+        except Exception as exc:
+            err_logger.log("menu_reset_center", exc)
+
+    def menu_quit() -> None:
+        hide_tooltip()
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+    menu = tk.Menu(
+        root,
+        tearoff=0,
+        bg=HUD_MENU_BG,
+        fg=HUD_MENU_FG,
+        activebackground=HUD_MENU_ACTIVE_BG,
+        activeforeground=HUD_MENU_ACTIVE_FG,
+        bd=1,
+    )
+    menu.add_command(label="停止自动剧情（人工）", command=menu_stop_manual)
+    menu.add_command(label="继续 / 启动自动剧情", command=menu_start_resume)
+    menu.add_separator()
+    menu.add_command(label="打开运行日志", command=menu_open_log)
+    menu.add_command(label="打开卡点截图目录", command=menu_open_stalls)
+    menu.add_separator()
+    menu.add_command(label="重置到任务栏居中", command=menu_reset_center)
+    menu.add_command(label="退出 HUD", command=menu_quit)
+
+    def on_right_click(e) -> None:
+        if st["dragging"]:
+            return
+        hide_tooltip()
+        st["menu_open"] = True
+        try:
+            menu.tk_popup(int(e.x_root), int(e.y_root))
+        except Exception as exc:
+            err_logger.log("context_menu", exc)
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+            st["menu_open"] = False
+
+    # --- Drag & resize ---
+
+    def _rel_x(e) -> int:
+        try:
+            return int(e.x_root) - int(root.winfo_rootx())
+        except Exception:
+            return int(getattr(e, "x", 0))
+
     def on_press(e) -> None:
-        w = root.winfo_width()
-        if e.x <= HUD_RESIZE_EDGE_PX:
+        hide_tooltip()
+        w = max(1, root.winfo_width())
+        rx = _rel_x(e)
+        if rx <= HUD_RESIZE_EDGE_PX:
             st["edge"] = "left"
-        elif e.x >= w - HUD_RESIZE_EDGE_PX:
+        elif rx >= w - HUD_RESIZE_EDGE_PX:
             st["edge"] = "right"
         else:
             st["edge"] = "body"
         st["dragging"] = True
         st["press_x"] = int(e.x_root)
         st["orig_x"] = root.winfo_x()
-        st["orig_w"] = root.winfo_width()
+        st["orig_w"] = w
+        _set_border(HUD_BORDER_DRAG)
 
     def on_drag(e) -> None:
         if not st["dragging"]:
@@ -642,60 +1542,101 @@ def build_and_run(*, refresh_s: float = 1.0, alpha: float = 0.85, anchor: str = 
             dx = int(e.x_root) - int(st["press_x"])
         except Exception:
             return
-        if st["edge"] == "body":
-            tb = find_taskbar_rect()
-            new_x = st["orig_x"] + dx
-            if tb is not None:
-                new_x = clamp_taskbar_x(new_x, tb, root.winfo_width())
-            st["x"] = new_x
+        edge = str(st["edge"] or "body")
+        tb = find_taskbar_rect()
+        new_x, new_w = compute_resized_bounds(edge, int(st["orig_x"]), int(st["orig_w"]), dx, tb)
+        st["x"] = new_x
+        st["w"] = new_w
+        if tb is None and edge == "body":
             root.geometry(f"+{max(0, new_x)}+{root.winfo_y()}")
-        elif st["edge"] == "right":
-            st["w"] = clamp_hud_width(st["orig_w"] + dx)
-            root.geometry(f"{int(st['w'])}x{root.winfo_height()}+{root.winfo_x()}+{root.winfo_y()}")
-        elif st["edge"] == "left":
-            new_w = clamp_hud_width(st["orig_w"] - dx)
-            st["x"] = st["orig_x"] + (st["orig_w"] - new_w)
-            root.geometry(f"{new_w}x{root.winfo_height()}+{max(0, int(st['x']))}+{root.winfo_y()}")
+        else:
+            y = tb[1] if tb is not None else root.winfo_y()
+            h = tb[3] if tb is not None else root.winfo_height()
+            root.geometry(f"{new_w}x{h}+{new_x}+{y}")
+            _update_label_text(new_w)
 
-    def on_release(e) -> None:
+    def on_release(_e) -> None:
         if not st["dragging"]:
             return
         st["dragging"] = False
         st["edge"] = None
+        _set_border(HUD_BORDER_IDLE)
         st["x"] = root.winfo_x()
-        st["w"] = root.winfo_width()
+        st["w"] = clamp_hud_width(root.winfo_width())
         save_hud_layout(layout_file, x=int(st["x"]), width=int(st["w"]))
+        _update_label_text(int(st["w"]))
 
     def on_hover(e) -> None:
         if st["dragging"]:
             return
         try:
-            w = root.winfo_width()
-            near_edge = e.x <= HUD_RESIZE_EDGE_PX or e.x >= w - HUD_RESIZE_EDGE_PX
-            root.configure(cursor="sb_h_double_arrow" if near_edge else "hand2")
+            w = max(1, root.winfo_width())
+            rx = _rel_x(e)
+            near_edge = rx <= HUD_RESIZE_EDGE_PX or rx >= w - HUD_RESIZE_EDGE_PX
+            cursor = "sb_h_double_arrow" if near_edge else "hand2"
+            root.configure(cursor=cursor)
+            container.configure(cursor=cursor)
+            label.configure(cursor=cursor)
+            status_bar.configure(cursor=cursor)
+            dot_canvas.configure(cursor=cursor)
         except Exception:
             pass
 
-    root.bind("<ButtonPress-1>", on_press)
-    root.bind("<B1-Motion>", on_drag)
-    root.bind("<ButtonRelease-1>", on_release)
-    root.bind("<Motion>", on_hover)
+    for widget in (root, container, status_bar, dot_canvas, label):
+        widget.bind("<ButtonPress-1>", on_press)
+        widget.bind("<B1-Motion>", on_drag)
+        widget.bind("<ButtonRelease-1>", on_release)
+        widget.bind("<Motion>", on_hover)
+        widget.bind("<Button-3>", on_right_click)
+        widget.bind("<Enter>", schedule_tooltip)
+        widget.bind("<Leave>", hide_tooltip)
+
+    def _refresh_state_and_ui() -> None:
+        state_payload = read_json_file(DEFAULT_STATE_FILE)
+        last_stop = ctl.read_last_stop(DEFAULT_STOP_FILE)
+        manual_stop = ctl.read_manual_stop_flag(DEFAULT_MANUAL_FLAG_FILE) is not None
+        wd_running = watchdog_alive(DEFAULT_WATCHDOG_PID_FILE)
+        story_running = auto_story_alive(DEFAULT_STORY_PID_FILE)
+        resume_count = read_watchdog_resume_count()
+        age = state_age_s(state_payload)
+        view = resolve_hud_view(
+            state_payload=state_payload,
+            state_age_s_value=age,
+            manual_stop=manual_stop,
+            watchdog_running=wd_running,
+            last_stop=last_stop,
+            auto_story_running=story_running,
+        )
+        st["view"] = view
+        st["state_payload"] = state_payload
+        st["last_stop"] = last_stop
+        st["manual_stop"] = manual_stop
+        st["watchdog_running"] = wd_running
+        st["auto_story_running"] = story_running
+        st["resume_count"] = resume_count
+
+        if not st["dragging"]:
+            tb = find_taskbar_rect()
+            if tb is not None:
+                sync_style("solid")
+                place_taskbar(tb)
+            else:
+                sync_style("through")
+                place_fallback()
+        _update_label_text()
+        root.update_idletasks()
+
+    def tick_once_refresh() -> None:
+        try:
+            _refresh_state_and_ui()
+        except Exception as exc:
+            err_logger.log("refresh", exc)
 
     def tick() -> None:
         try:
-            view = compute_view()
-            label.configure(text=view["text"], fg=HUD_COLORS.get(view["color"], HUD_COLORS["gray"]))
-            root.update_idletasks()
-            if not st["dragging"]:
-                tb = find_taskbar_rect()
-                if tb is not None:
-                    sync_style("solid")
-                    place_taskbar(tb)
-                else:
-                    sync_style("through")
-                    place_fallback()
-        except Exception:
-            pass
+            _refresh_state_and_ui()
+        except Exception as exc:
+            err_logger.log("tick", exc)
         root.after(max(100, int(refresh_s * 1000)), tick)
 
     tick()
@@ -705,7 +1646,7 @@ def build_and_run(*, refresh_s: float = 1.0, alpha: float = 0.85, anchor: str = 
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="pc_auto_story HUD strip (local-only)")
     ap.add_argument("--refresh-s", type=float, default=1.0)
-    ap.add_argument("--alpha", type=float, default=0.85)
+    ap.add_argument("--alpha", type=float, default=0.88)
     ap.add_argument(
         "--anchor",
         choices=("top", "bottom"),
