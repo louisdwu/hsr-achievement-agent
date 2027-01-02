@@ -27,6 +27,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import sys
 import tempfile
 import time
@@ -96,6 +97,37 @@ TURN_DEADBAND_DEG = 16.0
 TURN_GAIN = 0.38
 TURN_MAX_DEG = 60.0
 INITIAL_MAP_GOTO_DIST_PX = 60.0
+# Screen-space yellow quest diamond detection (complements minimap A* navigation).
+# Calibrated in 1920x1080 PC client space (scaled via `_to_1080p_bgr`).
+SCREEN_DIAMOND_HSV_LOW = (14, 100, 135)
+SCREEN_DIAMOND_HSV_HIGH = (34, 255, 255)
+SCREEN_DIAMOND_UI_MASKS_1080P = (
+    (0, 0, 420, 420),         # top-left minimap + HUD buttons + quest tracker
+    (1260, 0, 1920, 115),     # top-right menu icons + latency badge
+    (1615, 190, 1920, 700),   # right-side party list
+    (0, 880, 320, 1080),      # bottom-left chat / Enter / UID
+    (1520, 720, 1920, 1080),  # bottom-right skill buttons
+)
+SCREEN_DIAMOND_SIZE_MIN = 16
+SCREEN_DIAMOND_SIZE_MAX = 56
+SCREEN_DIAMOND_ASPECT_MIN = 0.72
+SCREEN_DIAMOND_AREA_MIN = 80.0
+SCREEN_DIAMOND_AREA_MAX = 1800.0
+SCREEN_DIAMOND_EXTENT_RANGE = (0.25, 0.72)
+SCREEN_DIAMOND_FILL_RANGE = (0.18, 0.70)
+SCREEN_DIAMOND_GOLD_PX_MIN = 50.0
+SCREEN_DIAMOND_CORNER_MAX = 0.15
+SCREEN_DIAMOND_SYM_MIN = 0.60
+SCREEN_DIAMOND_DICE_MIN = 0.72
+SCREEN_DIAMOND_RING_CONTRAST_MIN = 35.0
+# Conservative steering from screen-diamond horizontal offset [-1, 1].
+SCREEN_DIAMOND_DEADBAND_NORM = 0.08
+SCREEN_DIAMOND_HALF_FOV_DEG = 45.0
+SCREEN_DIAMOND_TURN_GAIN = 0.65
+SCREEN_DIAMOND_MAX_TURN_DEG = 32.0
+SCREEN_DIAMOND_ASSIST_DIST_PX = 32.0
+SCREEN_DIAMOND_ASSIST_GAIN = 0.45
+SCREEN_DIAMOND_ASSIST_MAX_TURN_DEG = 14.0
 # Capture-freeze guard (2027-01-02 stall incident): with client-bitblt returning a
 # frozen frame (settings menu / console window covering the game), the world branch
 # kept re-steering toward a stale heading and peeling endlessly. After a real turn
@@ -122,6 +154,8 @@ _TRANSIENT_CAPTURE_MARKERS = ("empty/black/flat",)
 
 # Pure-geometric 34x26 Sobel template for HSR dialogue hollow `▷|` icon (1080p space).
 _SKIP_TEMPLATE_CACHE: np.ndarray | None = None
+_QUEST_DIAMOND_TEMPLATE_CACHE: tuple[np.ndarray, np.ndarray] | None = None
+_QUEST_DISTANCE_RE = re.compile(r"(\d{1,4})\s*(?:米|m\b)", re.IGNORECASE)
 
 
 def _get_skip_template() -> np.ndarray:
@@ -236,6 +270,199 @@ def detect_minimap_gold_target(im: Image.Image) -> tuple[int, int] | None:
         if best is None or area > best[0]:
             best = (area, (int(round(cx)), int(round(cy))))
     return best[1] if best else None
+
+
+def _get_quest_diamond_template() -> tuple[np.ndarray, np.ndarray]:
+    """Return cached (hollow_diamond_mask, inner_ring_mask) in 32x32 space."""
+    global _QUEST_DIAMOND_TEMPLATE_CACHE
+    if _QUEST_DIAMOND_TEMPLATE_CACHE is not None:
+        return _QUEST_DIAMOND_TEMPLATE_CACHE
+    tpl = np.zeros((32, 32), dtype=np.uint8)
+    outer = np.array([[16, 1], [31, 16], [16, 31], [1, 16]], dtype=np.int32)
+    inner = np.array([[16, 9], [23, 16], [16, 23], [9, 16]], dtype=np.int32)
+    cv2.fillPoly(tpl, [outer], 255)
+    cv2.fillPoly(tpl, [inner], 0)
+    ring = np.zeros((32, 32), dtype=np.uint8)
+    cv2.polylines(ring, [inner], True, 255, 2)
+    _QUEST_DIAMOND_TEMPLATE_CACHE = (
+        (tpl > 0).astype(np.float32),
+        ring > 0,
+    )
+    return _QUEST_DIAMOND_TEMPLATE_CACHE
+
+
+def _ocr_diamond_distance_m(bgr_1080p: np.ndarray, x: int, y: int, w: int, h: int) -> int | None:
+    """Best-effort OCR of the distance label (e.g. '39米') directly below a quest diamond."""
+    try:
+        ih, iw = bgr_1080p.shape[:2]
+        cx = x + w // 2
+        x1 = max(0, cx - max(36, int(round(w * 1.8))))
+        x2 = min(iw, cx + max(36, int(round(w * 1.8))))
+        y1 = max(0, y + h + 2)
+        y2 = min(ih, y + h + max(36, int(round(h * 1.5))))
+        if x2 <= x1 or y2 <= y1:
+            return None
+        crop = bgr_1080p[y1:y2, x1:x2]
+        if crop.size == 0 or float(np.std(crop)) < 8.0:
+            return None
+        rgb_crop = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+        ocr = obs_mod._get_ocr()
+        res, _ = ocr(rgb_crop)
+        if not res:
+            return None
+        for item in res:
+            if not item or len(item) < 3:
+                continue
+            txt, score = str(item[1]).strip(), float(item[2])
+            if score < 0.45:
+                continue
+            m = _QUEST_DISTANCE_RE.search(txt)
+            if m:
+                return int(m.group(1))
+    except Exception:
+        return None
+    return None
+
+
+def detect_screen_quest_diamond(im: Image.Image, *, ocr_distance: bool = False) -> dict[str, Any]:
+    """Detect the golden 2D quest waypoint diamond in the main 3D world view.
+
+    Uses lightweight OpenCV (HSV gold threshold + UI exclusion masks + aspect/extent/fill
+    + left-right/top-bottom symmetry + pure-geometric hollow-diamond Dice + dark inner
+    ring contrast). Works at any 16:9 resolution via `_to_1080p_bgr`.
+
+    Returns a structured dict; `offset_x_norm` is in [-1.0, 1.0] (negative=left of center,
+    positive=right of center). `distance_m` is only populated when `ocr_distance=True`.
+    """
+    cw, ch = im.size
+    empty: dict[str, Any] = {
+        "found": False,
+        "pos": None,
+        "pos_1080p": None,
+        "bbox_1080p": None,
+        "offset_x_norm": 0.0,
+        "offset_y_norm": 0.0,
+        "area": 0.0,
+        "confidence": 0.0,
+        "dice": 0.0,
+        "sym_x": 0.0,
+        "sym_y": 0.0,
+        "ring_contrast": 0.0,
+        "distance_m": None,
+    }
+    bgr = _to_1080p_bgr(im)
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, np.array(SCREEN_DIAMOND_HSV_LOW), np.array(SCREEN_DIAMOND_HSV_HIGH))
+    for mx1, my1, mx2, my2 in SCREEN_DIAMOND_UI_MASKS_1080P:
+        mask[my1:my2, mx1:mx2] = 0
+    if not np.any(mask):
+        return empty
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    cnts, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    tpl, ring_mask = _get_quest_diamond_template()
+    tpl_sum = float(tpl.sum())
+
+    best_key: tuple[float, float] | None = None
+    best_data: dict[str, Any] | None = None
+    for cnt in cnts:
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        if not (SCREEN_DIAMOND_SIZE_MIN <= bw <= SCREEN_DIAMOND_SIZE_MAX):
+            continue
+        if not (SCREEN_DIAMOND_SIZE_MIN <= bh <= SCREEN_DIAMOND_SIZE_MAX):
+            continue
+        aspect = min(bw, bh) / float(max(bw, bh))
+        if aspect < SCREEN_DIAMOND_ASPECT_MIN:
+            continue
+        area = float(cv2.contourArea(cnt))
+        if not (SCREEN_DIAMOND_AREA_MIN <= area <= SCREEN_DIAMOND_AREA_MAX):
+            continue
+        box_area = float(bw * bh)
+        extent = area / box_area
+        if not (SCREEN_DIAMOND_EXTENT_RANGE[0] <= extent <= SCREEN_DIAMOND_EXTENT_RANGE[1]):
+            continue
+        patch = (mask[y : y + bh, x : x + bw] > 0).astype(np.float32)
+        gold_px = float(patch.sum())
+        fill = gold_px / box_area
+        if gold_px < SCREEN_DIAMOND_GOLD_PX_MIN:
+            continue
+        if not (SCREEN_DIAMOND_FILL_RANGE[0] <= fill <= SCREEN_DIAMOND_FILL_RANGE[1]):
+            continue
+        flipped_x = np.fliplr(patch)
+        flipped_y = np.flipud(patch)
+        sym_x = float(2.0 * (patch * flipped_x).sum() / max(1.0, gold_px + float(flipped_x.sum())))
+        sym_y = float(2.0 * (patch * flipped_y).sum() / max(1.0, gold_px + float(flipped_y.sum())))
+        if sym_x < SCREEN_DIAMOND_SYM_MIN or sym_y < SCREEN_DIAMOND_SYM_MIN:
+            continue
+
+        p32 = cv2.resize(patch, (32, 32), interpolation=cv2.INTER_AREA)
+        pn = (p32 > 0.25).astype(np.float32)
+        corner_mean = float(
+            (pn[:7, :7].mean() + pn[:7, 25:].mean() + pn[25:, :7].mean() + pn[25:, 25:].mean()) / 4.0
+        )
+        if corner_mean > SCREEN_DIAMOND_CORNER_MAX:
+            continue
+        dice = float(2.0 * (pn * tpl).sum() / max(1.0, float(pn.sum()) + tpl_sum))
+        if dice < SCREEN_DIAMOND_DICE_MIN:
+            continue
+
+        v_patch = hsv[y : y + bh, x : x + bw, 2]
+        v32 = cv2.resize(v_patch, (32, 32), interpolation=cv2.INTER_AREA)
+        ring_v = float(v32[ring_mask].mean())
+        core_v = float(v32[13:19, 13:19].mean())
+        ring_contrast = core_v - ring_v
+        if ring_contrast < SCREEN_DIAMOND_RING_CONTRAST_MIN:
+            continue
+
+        sym = 0.5 * (sym_x + sym_y)
+        ring_score = min(1.0, max(0.0, ring_contrast / 80.0))
+        conf = 0.55 * dice + 0.25 * sym + 0.20 * ring_score
+        cx_1080 = x + bw / 2.0
+        cy_1080 = y + bh / 2.0
+        off_x = max(-1.0, min(1.0, (cx_1080 - 960.0) / 960.0))
+        off_y = max(-1.0, min(1.0, (cy_1080 - 540.0) / 540.0))
+        key = (conf, -abs(off_x))
+        if best_key is None or key > best_key:
+            best_key = key
+            cx_cli = int(round(cx_1080 * cw / 1920.0))
+            cy_cli = int(round(cy_1080 * ch / 1080.0))
+            best_data = {
+                "found": True,
+                "pos": [cx_cli, cy_cli],
+                "pos_1080p": [int(round(cx_1080)), int(round(cy_1080))],
+                "bbox_1080p": [int(x), int(y), int(bw), int(bh)],
+                "offset_x_norm": round(off_x, 4),
+                "offset_y_norm": round(off_y, 4),
+                "area": round(area, 1),
+                "confidence": round(conf, 4),
+                "dice": round(dice, 4),
+                "sym_x": round(sym_x, 4),
+                "sym_y": round(sym_y, 4),
+                "ring_contrast": round(ring_contrast, 2),
+                "distance_m": None,
+            }
+
+    if best_data is None:
+        return empty
+    if ocr_distance:
+        bx, by, bw, bh = best_data["bbox_1080p"]
+        best_data["distance_m"] = _ocr_diamond_distance_m(bgr, bx, by, bw, bh)
+    return best_data
+
+
+def _compute_screen_diamond_turn(
+    offset_x_norm: float,
+    *,
+    gain: float = SCREEN_DIAMOND_TURN_GAIN,
+    deadband: float = SCREEN_DIAMOND_DEADBAND_NORM,
+    max_turn_deg: float = SCREEN_DIAMOND_MAX_TURN_DEG,
+) -> float:
+    """Convert normalized horizontal screen offset [-1, 1] into a conservative turn (deg)."""
+    if abs(offset_x_norm) <= deadband:
+        return 0.0
+    raw = float(offset_x_norm) * SCREEN_DIAMOND_HALF_FOV_DEG * float(gain)
+    return float(max(-max_turn_deg, min(max_turn_deg, raw)))
 
 
 def detect_photo_success_popup(im: Image.Image) -> dict[str, Any]:
@@ -1207,8 +1434,10 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                         last_action = action_taken
                         cli.note(action_taken, state=state, reason=f"{mm_note} stall={stall_streak}")
                     else:
+                        use_screen_diamond = not getattr(args, "no_screen_diamond", False)
                         desired_hdg = None
                         plan_note = "no_target_forward"
+                        turn_note = ""
                         if target is not None:
                             plan, _ = mp.plan_from_pil(im, target=target, snap_radius=PLAN_SNAP_RADIUS, render_diag=False)
                             segs = plan.get("segments") or []
@@ -1220,25 +1449,71 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                                 oy = target[1] - mp.MM_CENTER[1]
                                 desired_hdg = (math.degrees(math.atan2(ox, -oy)) + 360.0) % 360.0
                                 plan_note = f"fallback_hdg={desired_hdg:.1f}"
-                        turn_note = ""
-                        if desired_hdg is not None:
-                            cur = info["camera_deg"] if info["camera_deg"] >= 0 and info["camera_snr"] >= 4.0 else info["heading_deg"]
-                            if cur >= 0:
-                                err = nav_pc_bridge._angle_diff_deg(cur, desired_hdg)
-                                step_turn, turn_scale = _compute_damped_turn(
-                                    err, desired_hdg, prev_turn_err, prev_desired_hdg, turn_scale
-                                )
-                                prev_turn_err = err
-                                prev_desired_hdg = desired_hdg
+                            step_turn = 0.0
+                            if desired_hdg is not None:
+                                cur = info["camera_deg"] if info["camera_deg"] >= 0 and info["camera_snr"] >= 4.0 else info["heading_deg"]
+                                if cur >= 0:
+                                    err = nav_pc_bridge._angle_diff_deg(cur, desired_hdg)
+                                    step_turn, turn_scale = _compute_damped_turn(
+                                        err, desired_hdg, prev_turn_err, prev_desired_hdg, turn_scale
+                                    )
+                                    prev_turn_err = err
+                                    prev_desired_hdg = desired_hdg
+                                    adapt_note = ""
+                                    if step_turn != 0.0:
+                                        nav_pc_bridge._turn_deg(cli, step_turn, px_per_deg)
+                                        freeze_turn_seen = True
+                                        if info["camera_deg"] >= 0 and info["camera_snr"] >= 4.0:
+                                            px_per_deg, adapt_note = _verify_turn_overshoot(
+                                                cli, step_turn, info["camera_deg"], px_per_deg
+                                            )
+                                    turn_note = f" err={err:.1f} turn={step_turn:.1f} ts={turn_scale:.2f}{adapt_note}"
+                            # Conservative near-range alignment assist when minimap is already inside deadband.
+                            if (
+                                use_screen_diamond
+                                and step_turn == 0.0
+                                and target_dist is not None
+                                and target_dist <= SCREEN_DIAMOND_ASSIST_DIST_PX
+                            ):
+                                sd = detect_screen_quest_diamond(im)
+                                if sd.get("found"):
+                                    sd_nudge = _compute_screen_diamond_turn(
+                                        sd["offset_x_norm"],
+                                        gain=SCREEN_DIAMOND_ASSIST_GAIN,
+                                        max_turn_deg=SCREEN_DIAMOND_ASSIST_MAX_TURN_DEG,
+                                    )
+                                    if sd_nudge != 0.0:
+                                        nav_pc_bridge._turn_deg(cli, sd_nudge, px_per_deg)
+                                        freeze_turn_seen = True
+                                        adapt_note = ""
+                                        if info["camera_deg"] >= 0 and info["camera_snr"] >= 4.0:
+                                            px_per_deg, adapt_note = _verify_turn_overshoot(
+                                                cli, sd_nudge, info["camera_deg"], px_per_deg
+                                            )
+                                        plan_note = f"{plan_note}+sd_assist"
+                                        turn_note = (
+                                            f"{turn_note} sd_off={sd['offset_x_norm']:+.2f}"
+                                            f" sd_turn={sd_nudge:.1f} sd_conf={sd['confidence']:.2f}{adapt_note}"
+                                        )
+                        elif use_screen_diamond:
+                            sd = detect_screen_quest_diamond(im)
+                            if sd.get("found"):
+                                prev_turn_err = None
+                                prev_desired_hdg = None
+                                sd_turn = _compute_screen_diamond_turn(sd["offset_x_norm"])
                                 adapt_note = ""
-                                if step_turn != 0.0:
-                                    nav_pc_bridge._turn_deg(cli, step_turn, px_per_deg)
+                                if sd_turn != 0.0:
+                                    nav_pc_bridge._turn_deg(cli, sd_turn, px_per_deg)
                                     freeze_turn_seen = True
                                     if info["camera_deg"] >= 0 and info["camera_snr"] >= 4.0:
                                         px_per_deg, adapt_note = _verify_turn_overshoot(
-                                            cli, step_turn, info["camera_deg"], px_per_deg
+                                            cli, sd_turn, info["camera_deg"], px_per_deg
                                         )
-                                turn_note = f" err={err:.1f} turn={step_turn:.1f} ts={turn_scale:.2f}{adapt_note}"
+                                plan_note = (
+                                    f"screen_diamond(off={sd['offset_x_norm']:+.2f},"
+                                    f"conf={sd['confidence']:.2f})"
+                                )
+                                turn_note = f" sd_turn={sd_turn:.1f}{adapt_note}"
                         cli.key_hold("w+shift", hold_ms=800, post_ms=150)
                         action_taken = f"nav_sprint({plan_note})"
                         last_action = action_taken
@@ -1342,6 +1617,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-skip", action="store_true")
     ap.add_argument("--no-focus", action="store_true", help="Do not focus the game window on startup")
     ap.add_argument("--no-initial-map-goto", action="store_true", help="Skip one-time map quest-goto check when starting far from the objective")
+    ap.add_argument("--no-screen-diamond", action="store_true", help="Disable screen-space yellow quest diamond fallback/assist steering")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument(
         "--stop-file",

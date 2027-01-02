@@ -1628,5 +1628,310 @@ class TestPCAutoStoryPhotoSuccessPopup(unittest.TestCase):
         self.assertEqual(len(close_notes), 1)
 
 
+class TestPCAutoStoryScreenQuestDiamond(unittest.TestCase):
+    @staticmethod
+    def _draw_quest_diamond(arr: np.ndarray, cx: int, cy: int, radius: int = 14) -> np.ndarray:
+        """Draw a synthetic HSR-style golden hollow quest diamond (RGB array)."""
+        import cv2
+
+        r = radius
+        outer = np.array([[cx, cy - r], [cx + r, cy], [cx, cy + r], [cx - r, cy]], dtype=np.int32)
+        dark_r = max(3, int(round(r * 0.50)))
+        core_r = max(2, int(round(r * 0.30)))
+        dark = np.array(
+            [[cx, cy - dark_r], [cx + dark_r, cy], [cx, cy + dark_r], [cx - dark_r, cy]],
+            dtype=np.int32,
+        )
+        core = np.array(
+            [[cx, cy - core_r], [cx + core_r, cy], [cx, cy + core_r], [cx - core_r, cy]],
+            dtype=np.int32,
+        )
+        # RGB gold ~(220, 178, 72) -> HSV ~(22, 172, 220)
+        cv2.fillPoly(arr, [outer], (220, 178, 72))
+        cv2.fillPoly(arr, [dark], (40, 26, 10))
+        cv2.fillPoly(arr, [core], (242, 234, 185))
+        return arr
+
+    def _make_bg(self, width: int = 1920, height: int = 1080, color: tuple[int, int, int] = (75, 115, 155)) -> np.ndarray:
+        return np.full((height, width, 3), color, dtype=np.uint8)
+
+    def test_detects_synthetic_diamond_and_reports_offsets(self):
+        for cx, cy, expected_sign in ((960, 540, 0), (1416, 232, 1), (282, 459, -1), (1580, 360, 1)):
+            arr = self._make_bg()
+            self._draw_quest_diamond(arr, cx, cy, radius=14)
+            res = pas.detect_screen_quest_diamond(Image.fromarray(arr))
+            self.assertTrue(res["found"], msg=f"cx={cx} cy={cy} res={res}")
+            self.assertLessEqual(abs(res["pos_1080p"][0] - cx), 2)
+            self.assertLessEqual(abs(res["pos_1080p"][1] - cy), 2)
+            self.assertEqual(res["pos"], res["pos_1080p"])
+            self.assertGreaterEqual(res["confidence"], 0.80)
+            self.assertGreaterEqual(res["dice"], pas.SCREEN_DIAMOND_DICE_MIN)
+            self.assertGreaterEqual(res["ring_contrast"], pas.SCREEN_DIAMOND_RING_CONTRAST_MIN)
+            self.assertGreater(res["area"], pas.SCREEN_DIAMOND_AREA_MIN)
+            self.assertIsNone(res["distance_m"])
+            if expected_sign == 0:
+                self.assertAlmostEqual(res["offset_x_norm"], 0.0, places=2)
+            elif expected_sign > 0:
+                self.assertGreater(res["offset_x_norm"], 0.3)
+            else:
+                self.assertLess(res["offset_x_norm"], -0.3)
+
+    def test_scales_coords_for_1440p_client(self):
+        arr = self._make_bg(2560, 1440)
+        # (1280, 720) in 1440p maps to (960, 540); (1920, 480) maps to (1440, 360)
+        self._draw_quest_diamond(arr, 1920, 480, radius=19)
+        res = pas.detect_screen_quest_diamond(Image.fromarray(arr))
+        self.assertTrue(res["found"], msg=res)
+        self.assertLessEqual(abs(res["pos_1080p"][0] - 1440), 3)
+        self.assertLessEqual(abs(res["pos_1080p"][1] - 360), 3)
+        self.assertLessEqual(abs(res["pos"][0] - 1920), 4)
+        self.assertLessEqual(abs(res["pos"][1] - 480), 4)
+        self.assertAlmostEqual(res["offset_x_norm"], 0.5, delta=0.02)
+
+    def test_excludes_all_fixed_ui_mask_regions(self):
+        ui_positions = [
+            (56, 295),    # top-left quest tracker duplicate diamond
+            (180, 150),   # top-left minimap diamond
+            (1420, 55),   # top-right menu icons
+            (1760, 420),  # right-side party list
+            (120, 980),   # bottom-left chat / Enter
+            (1720, 880),  # bottom-right skill buttons
+        ]
+        for cx, cy in ui_positions:
+            arr = self._make_bg()
+            self._draw_quest_diamond(arr, cx, cy, radius=14)
+            res = pas.detect_screen_quest_diamond(Image.fromarray(arr))
+            self.assertFalse(res["found"], msg=f"UI mask leaked at ({cx},{cy}): {res}")
+
+    def test_rejects_negative_shapes_and_flat_frames(self):
+        import cv2
+
+        # Flat frames
+        for color in ((0, 0, 0), (255, 255, 255), (220, 180, 70)):
+            res = pas.detect_screen_quest_diamond(Image.new("RGB", (1920, 1080), color=color))
+            self.assertFalse(res["found"], msg=color)
+
+        # Solid golden square
+        sq = self._make_bg()
+        cv2.rectangle(sq, (946, 526), (974, 554), (220, 178, 72), -1)
+        self.assertFalse(pas.detect_screen_quest_diamond(Image.fromarray(sq))["found"])
+
+        # Solid golden circle (no dark inner ring)
+        cir = self._make_bg()
+        cv2.circle(cir, (960, 540), 14, (220, 178, 72), -1)
+        self.assertFalse(pas.detect_screen_quest_diamond(Image.fromarray(cir))["found"])
+
+        # Solid golden diamond (no dark inner ring / pale core)
+        solid_d = self._make_bg()
+        pts = np.array([[960, 526], [974, 540], [960, 554], [946, 540]], dtype=np.int32)
+        cv2.fillPoly(solid_d, [pts], (220, 178, 72))
+        self.assertFalse(pas.detect_screen_quest_diamond(Image.fromarray(solid_d))["found"])
+
+        # Elongated golden bar (bad aspect ratio)
+        bar = self._make_bg()
+        cv2.rectangle(bar, (920, 530), (1000, 548), (220, 178, 72), -1)
+        self.assertFalse(pas.detect_screen_quest_diamond(Image.fromarray(bar))["found"])
+
+        # Tiny sparkle and huge blob
+        tiny = self._make_bg()
+        self._draw_quest_diamond(tiny, 960, 540, radius=4)
+        self.assertFalse(pas.detect_screen_quest_diamond(Image.fromarray(tiny))["found"])
+        huge = self._make_bg()
+        self._draw_quest_diamond(huge, 960, 540, radius=45)
+        self.assertFalse(pas.detect_screen_quest_diamond(Image.fromarray(huge))["found"])
+
+        # Asymmetric golden wedge
+        asym = self._make_bg()
+        pts_a = np.array([[960, 526], [982, 535], [965, 554], [954, 546]], dtype=np.int32)
+        cv2.fillPoly(asym, [pts_a], (220, 178, 72))
+        self.assertFalse(pas.detect_screen_quest_diamond(Image.fromarray(asym))["found"])
+
+    def test_optional_distance_ocr_is_opt_in_and_safe(self):
+        arr = self._make_bg()
+        self._draw_quest_diamond(arr, 1141, 577, radius=14)
+        # Put high-contrast noise directly below so std gate passes
+        arr[600:625, 1110:1170] = 240
+        arr[605:620, 1120:1160] = 30
+        im = Image.fromarray(arr)
+
+        with mock.patch.object(pas.obs_mod, "_get_ocr") as get_ocr:
+            res_no_ocr = pas.detect_screen_quest_diamond(im)
+        self.assertTrue(res_no_ocr["found"])
+        self.assertIsNone(res_no_ocr["distance_m"])
+        get_ocr.assert_not_called()
+
+        fake_ocr = mock.MagicMock(return_value=([([[0, 0], [30, 0]], "39米", 0.96)], 0.01))
+        with mock.patch.object(pas.obs_mod, "_get_ocr", return_value=fake_ocr):
+            res_ok = pas.detect_screen_quest_diamond(im, ocr_distance=True)
+        self.assertEqual(res_ok["distance_m"], 39)
+
+        fake_ocr_m = mock.MagicMock(return_value=([([[0, 0], [30, 0]], "120 m", 0.80)], 0.01))
+        with mock.patch.object(pas.obs_mod, "_get_ocr", return_value=fake_ocr_m):
+            res_m = pas.detect_screen_quest_diamond(im, ocr_distance=True)
+        self.assertEqual(res_m["distance_m"], 120)
+
+        fake_ocr_low = mock.MagicMock(return_value=([([[0, 0], [30, 0]], "88米", 0.20)], 0.01))
+        with mock.patch.object(pas.obs_mod, "_get_ocr", return_value=fake_ocr_low):
+            res_low = pas.detect_screen_quest_diamond(im, ocr_distance=True)
+        self.assertIsNone(res_low["distance_m"])
+
+        with mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=RuntimeError("ocr down")):
+            res_err = pas.detect_screen_quest_diamond(im, ocr_distance=True)
+        self.assertTrue(res_err["found"])
+        self.assertIsNone(res_err["distance_m"])
+
+    def test_compute_screen_diamond_turn_deadband_sign_and_cap(self):
+        self.assertEqual(pas._compute_screen_diamond_turn(0.0), 0.0)
+        self.assertEqual(pas._compute_screen_diamond_turn(pas.SCREEN_DIAMOND_DEADBAND_NORM), 0.0)
+        self.assertEqual(pas._compute_screen_diamond_turn(-pas.SCREEN_DIAMOND_DEADBAND_NORM), 0.0)
+        right = pas._compute_screen_diamond_turn(0.5)
+        left = pas._compute_screen_diamond_turn(-0.5)
+        self.assertGreater(right, 0.0)
+        self.assertAlmostEqual(left, -right, places=6)
+        self.assertLessEqual(pas._compute_screen_diamond_turn(1.0, max_turn_deg=20.0), 20.0)
+        self.assertGreaterEqual(pas._compute_screen_diamond_turn(-1.0, max_turn_deg=20.0), -20.0)
+
+    def _run_world_steps(
+        self,
+        *,
+        target: tuple[int, int] | None,
+        screen_diamond: dict | None,
+        no_screen_diamond: bool = False,
+        plan_segments: list[dict] | None = None,
+        camera_deg: float = 0.0,
+        heading_deg: float = 0.0,
+    ):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1}, "details": {"width": 1920, "height": 1080}}
+        frame = Image.new("RGB", (1920, 1080), color=(40, 50, 60))
+        fake.capture_pil_image.return_value = frame
+        world_info = {
+            "state": "world",
+            "size": [1920, 1080],
+            "heading_deg": heading_deg,
+            "heading_iou": 0.9,
+            "camera_deg": camera_deg,
+            "camera_snr": 8.0,
+            "has_f": False,
+            "f_ratio": 0.0,
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+        }
+        sd_val = screen_diamond or {
+            "found": False,
+            "offset_x_norm": 0.0,
+            "confidence": 0.0,
+        }
+        emitted: list[dict] = []
+        with tempfile.TemporaryDirectory() as td:
+            args = pas.build_parser().parse_args([
+                "--max-steps", "2",
+                "--interval-s", "0",
+                "--no-focus",
+                "--no-initial-map-goto",
+                "--stop-file", str(pathlib.Path(td) / "last_stop.json"),
+                *(["--no-screen-diamond"] if no_screen_diamond else []),
+            ])
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=world_info),
+                mock.patch.object(pas, "detect_minimap_gold_target", return_value=target),
+                mock.patch.object(pas, "detect_screen_quest_diamond", return_value=sd_val) as sd_mock,
+                mock.patch.object(pas, "_verify_turn_overshoot", side_effect=lambda _c, _d, _p, ppd: (ppd, "")),
+                mock.patch.object(pas.nav_pc_bridge, "_turn_deg") as turn_mock,
+                mock.patch.object(pas.mp, "plan_from_pil", return_value=({"segments": plan_segments or []}, None)),
+                mock.patch.object(pas, "_emit", side_effect=emitted.append),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+            ):
+                rc = pas.run_loop(args, client=fake)
+        self.assertEqual(rc, 0)
+        return fake, sd_mock, turn_mock, emitted
+
+    def test_world_minimap_lost_steers_toward_screen_diamond(self):
+        fake, sd_mock, turn_mock, emitted = self._run_world_steps(
+            target=None,
+            screen_diamond={"found": True, "offset_x_norm": 0.5, "confidence": 0.91},
+        )
+        sd_mock.assert_called_once()
+        turn_mock.assert_called_once()
+        turn_deg = turn_mock.call_args.args[1]
+        self.assertGreater(turn_deg, 0.0)
+        self.assertLessEqual(turn_deg, pas.SCREEN_DIAMOND_MAX_TURN_DEG)
+        step_actions = [e["action"] for e in emitted if e.get("kind") == "step"]
+        self.assertTrue(any("screen_diamond(" in a for a in step_actions), msg=step_actions)
+        self.assertEqual([c.args[0] for c in fake.key_hold.call_args_list], ["v", "w+shift"])
+
+    def test_world_minimap_lost_centered_diamond_walks_straight(self):
+        fake, sd_mock, turn_mock, emitted = self._run_world_steps(
+            target=None,
+            screen_diamond={"found": True, "offset_x_norm": 0.03, "confidence": 0.90},
+        )
+        sd_mock.assert_called_once()
+        turn_mock.assert_not_called()
+        step_actions = [e["action"] for e in emitted if e.get("kind") == "step"]
+        self.assertTrue(any("screen_diamond(" in a for a in step_actions), msg=step_actions)
+        self.assertEqual([c.args[0] for c in fake.key_hold.call_args_list], ["v", "w+shift"])
+
+    def test_world_no_screen_diamond_flag_disables_fallback_and_assist(self):
+        # Fallback disabled when minimap lost
+        _, sd_mock, turn_mock, emitted = self._run_world_steps(
+            target=None,
+            screen_diamond={"found": True, "offset_x_norm": 0.6, "confidence": 0.92},
+            no_screen_diamond=True,
+        )
+        sd_mock.assert_not_called()
+        turn_mock.assert_not_called()
+        step_actions = [e["action"] for e in emitted if e.get("kind") == "step"]
+        self.assertTrue(any("no_target_forward" in a for a in step_actions), msg=step_actions)
+
+        # Assist disabled when close to minimap target
+        _, sd_mock2, turn_mock2, _ = self._run_world_steps(
+            target=(100, 80),  # distance 20px from center (100, 100)
+            screen_diamond={"found": True, "offset_x_norm": -0.5, "confidence": 0.92},
+            no_screen_diamond=True,
+            plan_segments=[{"heading_deg": 0.0}],
+            camera_deg=0.0,
+        )
+        sd_mock2.assert_not_called()
+        turn_mock2.assert_not_called()
+
+    def test_world_minimap_present_keeps_astar_primary_and_assists_when_close_aligned(self):
+        # Far target: A* primary, screen diamond not consulted
+        _, sd_far, turn_far, emitted_far = self._run_world_steps(
+            target=(100, 50),  # dist=50 > SCREEN_DIAMOND_ASSIST_DIST_PX (32)
+            screen_diamond={"found": True, "offset_x_norm": 0.6, "confidence": 0.92},
+            plan_segments=[{"heading_deg": 0.0}],
+            camera_deg=0.0,
+        )
+        sd_far.assert_not_called()
+        turn_far.assert_not_called()
+        self.assertTrue(any("astar_hdg=0.0" in e["action"] for e in emitted_far if e.get("kind") == "step"))
+
+        # Close target, A* wants a turn (> deadband): A* wins, screen diamond not consulted
+        _, sd_turn, turn_astar, _ = self._run_world_steps(
+            target=(120, 100),  # dist=20
+            screen_diamond={"found": True, "offset_x_norm": -0.6, "confidence": 0.92},
+            plan_segments=[{"heading_deg": 90.0}],
+            camera_deg=0.0,
+        )
+        sd_turn.assert_not_called()
+        turn_astar.assert_called_once()
+        self.assertGreater(turn_astar.call_args.args[1], 0.0)
+
+        # Close target, A* inside deadband (step_turn==0): conservative screen-diamond nudge
+        _, sd_close, turn_close, emitted_close = self._run_world_steps(
+            target=(100, 80),  # dist=20 <= 32
+            screen_diamond={"found": True, "offset_x_norm": -0.6, "confidence": 0.92},
+            plan_segments=[{"heading_deg": 0.0}],
+            camera_deg=0.0,
+        )
+        sd_close.assert_called_once()
+        turn_close.assert_called_once()
+        nudge = turn_close.call_args.args[1]
+        self.assertLess(nudge, 0.0)
+        self.assertGreaterEqual(nudge, -pas.SCREEN_DIAMOND_ASSIST_MAX_TURN_DEG)
+        self.assertTrue(any("+sd_assist" in e["action"] for e in emitted_close if e.get("kind") == "step"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
