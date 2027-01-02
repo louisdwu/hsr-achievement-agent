@@ -758,5 +758,90 @@ class TestResolveGuiPythonExecutable(unittest.TestCase):
                 self.assertEqual(popen.call_args.args[0][0], gui_py)
 
 
+class TestNoWindowAndWin32PidAlive(unittest.TestCase):
+    def test_no_window_kwargs_nt_and_posix(self):
+        self.assertEqual(ctl._no_window_kwargs("nt"), {"creationflags": 0x08000000})
+        self.assertEqual(ctl._no_window_kwargs("posix"), {})
+        with mock.patch.object(ctl.os, "name", "nt"):
+            self.assertEqual(ctl._no_window_kwargs(), {"creationflags": 0x08000000})
+        with mock.patch.object(ctl.os, "name", "posix"):
+            self.assertEqual(ctl._no_window_kwargs(), {})
+
+    def _make_fake_kernel32(self, *, handle: int, exit_code: int = 0, exit_ok: bool = True):
+        import ctypes
+        from ctypes import wintypes
+
+        class FakeKernel32:
+            def __init__(self):
+                self.open_calls = []
+                self.exit_calls = []
+                self.closed_handles = []
+
+            def OpenProcess(self, access, inherit, pid):
+                self.open_calls.append((access, inherit, pid))
+                return handle
+
+            def GetExitCodeProcess(self, h, out_ptr):
+                self.exit_calls.append(h)
+                if exit_ok:
+                    ctypes.cast(out_ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = exit_code
+                    return 1
+                return 0
+
+            def CloseHandle(self, h):
+                self.closed_handles.append(h)
+                return 1
+
+        return FakeKernel32()
+
+    def test_pid_alive_win32_still_active_is_true_and_closes_handle(self):
+        k32 = self._make_fake_kernel32(handle=0x123456789ABCDEF0, exit_code=ctl.STILL_ACTIVE)
+        self.assertTrue(ctl._pid_alive_win32(4321, kernel32=k32, get_last_error_fn=lambda: 0))
+        self.assertEqual(k32.open_calls, [(ctl.PROCESS_QUERY_LIMITED_INFORMATION, False, 4321)])
+        self.assertEqual(k32.exit_calls, [0x123456789ABCDEF0])
+        self.assertEqual(k32.closed_handles, [0x123456789ABCDEF0])
+
+    def test_pid_alive_win32_exited_code_is_false_and_closes_handle(self):
+        k32 = self._make_fake_kernel32(handle=42, exit_code=0)
+        self.assertFalse(ctl._pid_alive_win32(4321, kernel32=k32, get_last_error_fn=lambda: 0))
+        self.assertEqual(k32.closed_handles, [42])
+
+    def test_pid_alive_win32_invalid_parameter_is_false(self):
+        k32 = self._make_fake_kernel32(handle=0)
+        self.assertFalse(
+            ctl._pid_alive_win32(99999, kernel32=k32, get_last_error_fn=lambda: ctl.ERROR_INVALID_PARAMETER)
+        )
+        self.assertEqual(k32.closed_handles, [])
+
+    def test_pid_alive_win32_access_denied_is_true(self):
+        k32 = self._make_fake_kernel32(handle=0)
+        self.assertTrue(
+            ctl._pid_alive_win32(4, kernel32=k32, get_last_error_fn=lambda: ctl.ERROR_ACCESS_DENIED)
+        )
+        self.assertEqual(k32.closed_handles, [])
+
+    def test_pid_alive_nt_dispatches_to_win32_without_subprocess(self):
+        with mock.patch.object(ctl.os, "name", "nt"), mock.patch.object(
+            ctl, "_pid_alive_win32", return_value=True
+        ) as win32_mock, mock.patch.object(ctl.subprocess, "run") as run_mock:
+            self.assertTrue(ctl._pid_alive(1234))
+            win32_mock.assert_called_once_with(1234)
+            run_mock.assert_not_called()
+
+    def test_schtasks_calls_pass_create_no_window_on_nt(self):
+        seen_kwargs = []
+
+        def run_fn(argv, **kwargs):
+            seen_kwargs.append((argv, kwargs))
+            return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(ctl.os, "name", "nt"):
+            ctl.spawn_hud_via_schtasks(["pythonw.exe", "story_hud.py"], run_fn=run_fn)
+            ctl.cleanup_hud_schtasks(run_fn=run_fn)
+        self.assertEqual(len(seen_kwargs), 5)
+        for argv, kwargs in seen_kwargs:
+            self.assertEqual(kwargs.get("creationflags"), 0x08000000, msg=f"missing CREATE_NO_WINDOW for {argv}")
+
+
 if __name__ == "__main__":
     unittest.main()

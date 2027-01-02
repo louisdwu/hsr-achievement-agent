@@ -54,6 +54,20 @@ try:
 except Exception:
     pass
 
+CREATE_NO_WINDOW_FLAG = 0x08000000
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+STILL_ACTIVE = 259
+ERROR_ACCESS_DENIED = 5
+ERROR_INVALID_PARAMETER = 87
+
+
+def _no_window_kwargs(os_name: str | None = None) -> dict[str, int]:
+    """Return subprocess creationflags to suppress console windows on Windows."""
+    name = os.name if os_name is None else os_name
+    if name == "nt":
+        return {"creationflags": int(getattr(subprocess, "CREATE_NO_WINDOW", CREATE_NO_WINDOW_FLAG))}
+    return {}
+
 DEFAULT_CACHE_DIR = ROOT_DIR / "cache" / "pc_bridge"
 DEFAULT_STOP_FILE = DEFAULT_CACHE_DIR / "last_stop.json"
 DEFAULT_SHEET_FILE = DEFAULT_CACHE_DIR / "watchdog_sheet.jpg"
@@ -303,6 +317,7 @@ def list_tool_processes(script_name: str = "pc_auto_story.py") -> list[dict[str,
                 encoding="utf-8",
                 errors="replace",
                 timeout=8.0,
+                **_no_window_kwargs(),
             )
             if proc.returncode != 0:
                 return None
@@ -771,19 +786,70 @@ def _read_pid_file(pid_file: pathlib.Path | str) -> dict[str, Any] | None:
         return None
 
 
+_KERNEL32_CACHE: Any = None
+
+
+def _get_win32_kernel32() -> Any:
+    global _KERNEL32_CACHE
+    if _KERNEL32_CACHE is not None:
+        return _KERNEL32_CACHE
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = wintypes.BOOL
+    _KERNEL32_CACHE = k32
+    return k32
+
+
+def _pid_alive_win32(
+    pid: int,
+    *,
+    kernel32: Any | None = None,
+    get_last_error_fn: Callable[[], int] | None = None,
+) -> bool:
+    """Check Windows PID liveness via OpenProcess + GetExitCodeProcess without spawning tasklist."""
+    import ctypes
+    from ctypes import wintypes
+
+    if pid <= 0 or pid > 0xFFFFFFFF:
+        return False
+    k32 = kernel32 if kernel32 is not None else _get_win32_kernel32()
+    if get_last_error_fn is None:
+        set_err = getattr(ctypes, "set_last_error", None)
+        if set_err is not None:
+            set_err(0)
+        get_err: Callable[[], int] = getattr(ctypes, "get_last_error", lambda: 0)
+    else:
+        get_err = get_last_error_fn
+    handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        err = int(get_err())
+        if err == ERROR_ACCESS_DENIED:
+            return True
+        if err == ERROR_INVALID_PARAMETER:
+            return False
+        return False
+    try:
+        exit_code = wintypes.DWORD(0)
+        ok = k32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+        if not ok:
+            return int(get_err()) == ERROR_ACCESS_DENIED
+        return int(exit_code.value) == STILL_ACTIVE
+    finally:
+        k32.CloseHandle(handle)
+
+
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if os.name == "nt":
-        proc = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5.0,
-        )
-        return proc.returncode == 0 and f'"{pid}"' in (proc.stdout or "")
+        return _pid_alive_win32(pid)
     try:
         os.kill(pid, 0)
         return True
@@ -802,6 +868,7 @@ def _stop_pid_gracefully(pid: int, timeout_s: float = 5.0) -> bool:
             capture_output=True,
             text=True,
             timeout=5.0,
+            **_no_window_kwargs(),
         )
         deadline = time.monotonic() + max(0.5, float(timeout_s))
         while time.monotonic() < deadline:
@@ -813,6 +880,7 @@ def _stop_pid_gracefully(pid: int, timeout_s: float = 5.0) -> bool:
             capture_output=True,
             text=True,
             timeout=5.0,
+            **_no_window_kwargs(),
         )
         time.sleep(0.25)
         return not _pid_alive(pid)
@@ -875,6 +943,7 @@ def _spawn_detached_via_wmi(cmd: list[str], *, log_path: pathlib.Path, cwd: path
             encoding="utf-8",
             errors="replace",
             timeout=10.0,
+            **_no_window_kwargs(),
         )
         out = (res.stdout or "").strip().splitlines()
         if res.returncode == 0 and out and out[-1].strip().isdigit():
@@ -1038,13 +1107,13 @@ def spawn_hud_via_schtasks(
         return {"ok": False, "spawn_method": "schtasks", "error": "schtasks requires Windows"}
     result: dict[str, Any] = {"ok": False, "spawn_method": "schtasks", "task": task_name}
     try:
-        created = run_fn(["schtasks", *build_hud_schtasks_args(cmd, task_name=task_name)], capture_output=True, text=True, timeout=15.0)
+        created = run_fn(["schtasks", *build_hud_schtasks_args(cmd, task_name=task_name)], capture_output=True, text=True, timeout=15.0, **_no_window_kwargs())
         result["create_rc"] = getattr(created, "returncode", -1)
     except Exception as exc:
         result["create_error"] = str(exc)[:200]
         return result
     try:
-        run_res = run_fn(["schtasks", "/Run", "/TN", task_name], capture_output=True, text=True, timeout=15.0)
+        run_res = run_fn(["schtasks", "/Run", "/TN", task_name], capture_output=True, text=True, timeout=15.0, **_no_window_kwargs())
         result["run_rc"] = getattr(run_res, "returncode", -1)
         result["stderr"] = str(getattr(run_res, "stderr", "") or "")[:200]
         result["ok"] = result["run_rc"] == 0
@@ -1062,19 +1131,19 @@ def cleanup_hud_schtasks(
     if os.name != "nt":
         return {"ok": True, "skipped": "non-windows"}
     try:
-        queried = run_fn(["schtasks", "/Query", "/TN", task_name], capture_output=True, text=True, timeout=15.0)
+        queried = run_fn(["schtasks", "/Query", "/TN", task_name], capture_output=True, text=True, timeout=15.0, **_no_window_kwargs())
         if getattr(queried, "returncode", 1) != 0:
             return {"ok": True, "skipped": "task-not-found"}
     except Exception as exc:
         return {"ok": False, "error": str(exc)[:200]}
     out: dict[str, Any] = {"ok": True, "task": task_name}
     try:
-        ended = run_fn(["schtasks", "/End", "/TN", task_name], capture_output=True, text=True, timeout=15.0)
+        ended = run_fn(["schtasks", "/End", "/TN", task_name], capture_output=True, text=True, timeout=15.0, **_no_window_kwargs())
         out["end_rc"] = getattr(ended, "returncode", -1)
     except Exception as exc:
         out["end_error"] = str(exc)[:200]
     try:
-        deleted = run_fn(["schtasks", "/Delete", "/TN", task_name, "/F"], capture_output=True, text=True, timeout=15.0)
+        deleted = run_fn(["schtasks", "/Delete", "/TN", task_name, "/F"], capture_output=True, text=True, timeout=15.0, **_no_window_kwargs())
         out["delete_rc"] = getattr(deleted, "returncode", -1)
         out["ok"] = out.get("delete_rc") == 0
     except Exception as exc:
