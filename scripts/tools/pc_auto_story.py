@@ -62,6 +62,8 @@ from backends import nav_pc_bridge, pc_bridge as pcb  # noqa: E402
 import minimap_planner as mp  # noqa: E402
 import teleport as tp  # noqa: E402
 from nav import (
+    ControllerConfig as _ControllerConfig,
+    LocalNavController as _LocalNavController,
     MinimapFrame as _NavMinimapFrame,
     NavGoal as _NavGoal,
     PCBridgeNavAdapter as _PCBridgeNavAdapter,
@@ -1370,6 +1372,62 @@ class _InputRetryClient:
         return _call
 
 
+class _StoryNavAdapter(_PCBridgeNavAdapter):
+    """pc_auto_story wrapper over `PCBridgeNavAdapter` (no changes to `scripts/nav/` API).
+
+    Preserves F-loop cooldown braking, `_verify_turn_overshoot` adaptive px_per_deg,
+    `--legacy-blind-sprint` key_hold movement and last-frame tracking for pc-freeze-guard.
+    """
+
+    def __init__(
+        self,
+        client: Any,
+        *,
+        px_per_deg: float | None = None,
+        f_check_fn: Any | None = None,
+        legacy_blind_sprint: bool = False,
+    ) -> None:
+        super().__init__(client, px_per_deg=px_per_deg)
+        self.f_check_fn = f_check_fn
+        self.legacy_blind_sprint = bool(legacy_blind_sprint)
+        self.on_turn: Any | None = None
+        self.camera_deg = -1.0
+        self.camera_snr = 0.0
+        self.last_frame: Image.Image | None = None
+
+    def turn_deg(self, deg: float) -> dict[str, Any]:
+        res = super().turn_deg(deg)
+        if abs(float(deg)) > 1e-3:
+            if self.on_turn is not None:
+                self.on_turn(deg)
+            if self.camera_deg >= 0 and self.camera_snr >= 4.0:
+                self.px_per_deg, _adapt = _verify_turn_overshoot(
+                    self.client, float(deg), self.camera_deg, self.px_per_deg
+                )
+        return res
+
+    def move_slice(self, combo: str, max_ms: int, **kwargs: Any) -> dict[str, Any]:
+        if self.legacy_blind_sprint:
+            self.client.key_hold(combo, hold_ms=SPRINT_HOLD_MS, post_ms=150)
+            self.last_frame = self.capture()
+            return {
+                "combo": combo,
+                "batches": 1,
+                "elapsed_ms": SPRINT_HOLD_MS,
+                "stopped": "TIME_UP",
+                "f_text": None,
+                "blocked_keyword": None,
+                "moved_px": None,
+                "last_frame": self.last_frame,
+            }
+        if self.f_check_fn is not None:
+            kwargs["f_check_fn"] = self.f_check_fn
+        mv = super().move_slice(combo, max_ms, **kwargs)
+        if mv.get("last_frame") is not None:
+            self.last_frame = mv["last_frame"]
+        return mv
+
+
 def _emit(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, ensure_ascii=False), flush=True)
 
@@ -1666,6 +1724,43 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
     nav_mem = NavMemory(anchor_cooldown_steps=ANCHOR_COOLDOWN_STEPS)
     last_active_hdg: float | None = None
     use_legacy_blind_sprint = bool(getattr(args, "legacy_blind_sprint", False))
+    use_legacy_nav_branch = bool(getattr(args, "legacy_nav_branch", False))
+    force_stall_recovery = False
+    nav_adapter: _StoryNavAdapter | None = None
+    nav_controller: _LocalNavController | None = None
+    if not use_legacy_nav_branch:
+
+        def _mark_nav_turn(_deg: float) -> None:
+            nonlocal freeze_turn_seen
+            freeze_turn_seen = True
+
+        def _nav_f_check(cur_im: Image.Image) -> tuple[bool, str]:
+            has_f_now, _ = obs_mod.detect_f_prompt(cur_im)
+            if not has_f_now:
+                return False, ""
+            txt_now = obs_mod.ocr_f_prompt_text(cur_im) or ""
+            blocked_now, _ = ui_coords.is_blocked_text(txt_now)
+            if blocked_now:
+                return True, txt_now
+            if f_cooldown_steps > 0:
+                return False, ""
+            return True, txt_now
+
+        nav_adapter = _StoryNavAdapter(
+            cli,
+            px_per_deg=px_per_deg,
+            f_check_fn=_nav_f_check,
+            legacy_blind_sprint=use_legacy_blind_sprint,
+        )
+        nav_adapter.on_turn = _mark_nav_turn
+        nav_controller = _LocalNavController(
+            nav_adapter,
+            config=_ControllerConfig(
+                max_sprint_ms=SPRINT_HOLD_MS,
+                stall_min_px=SPRINT_STALL_MIN_PX,
+                stall_patience=SPRINT_STALL_PATIENCE,
+            ),
+        )
     stop_reason = "max-steps"
     started = False
 
@@ -1749,6 +1844,7 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                 if state != "phone_menu":
                     phone_close_attempts = 0
                 if state != "world":
+                    force_stall_recovery = False
                     stall_anchor_im = None
                     unmoved_blind_streak = 0
                     peel_attempted_for_anchor = False
@@ -1973,6 +2069,8 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                             if rec.get("ok"):
                                 nav_mem.record_teleport(steps_run, ok=True)
                                 nav_mem.local_obstacles.clear()
+                                if nav_controller is not None:
+                                    nav_controller.reset()
                             continue
 
                         if not initial_map_checked and target_dist is not None and target_dist < INITIAL_MAP_GOTO_DIST_PX:
@@ -2062,7 +2160,8 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                             prev_im = None
                             continue
 
-                        if stall_streak >= MAX_STALL_STREAK:
+                        if force_stall_recovery or stall_streak >= MAX_STALL_STREAK:
+                            force_stall_recovery = False
                             if recoveries >= MAX_RECOVERIES:
                                 stop_reason = "stall-limit"
                                 break
@@ -2113,6 +2212,8 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                             if rec.get("ok"):
                                 nav_mem.record_teleport(steps_run, ok=True)
                                 nav_mem.local_obstacles.clear()
+                                if nav_controller is not None:
+                                    nav_controller.reset()
                                 action_taken = "teleport_quest_goto_ok"
                             else:
                                 if freeze_turn_seen:
@@ -2183,6 +2284,102 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                             action_taken = f"unstuck_backoff(dir={dir_lbl},deg={UNSTUCK_BACKOFF_TURN_DEG:.0f})"
                             last_action = action_taken
                             cli.note(action_taken, state=state, reason=f"{mm_note} stall={stall_streak}")
+                        elif not use_legacy_nav_branch:
+                            assert nav_adapter is not None and nav_controller is not None
+                            use_screen_diamond = not getattr(args, "no_screen_diamond", False)
+                            nav_adapter.camera_deg = info["camera_deg"]
+                            nav_adapter.camera_snr = info["camera_snr"]
+                            nav_adapter.px_per_deg = px_per_deg
+                            cur_hdg = (
+                                info["camera_deg"]
+                                if info["camera_deg"] >= 0 and info["camera_snr"] >= 4.0
+                                else info["heading_deg"]
+                            )
+                            goal_hdg: float | None = None
+                            sd_note = ""
+                            if marker is not None:
+                                goal = _NavGoal(
+                                    kind="point",
+                                    target_xy=marker["xy"],
+                                    radius=6.0,
+                                    has_portal_badge=bool(marker.get("has_portal_badge")),
+                                    is_rim_clamped=bool(marker.get("is_rim_clamped")),
+                                )
+                                if (
+                                    use_screen_diamond
+                                    and target_dist is not None
+                                    and target_dist <= SCREEN_DIAMOND_ASSIST_DIST_PX
+                                ):
+                                    sd = _nav_markers.detect_screen_quest_marker(im)
+                                    if sd.get("found"):
+                                        sd_nudge = _compute_screen_diamond_turn(
+                                            sd["offset_x_norm"],
+                                            gain=SCREEN_DIAMOND_ASSIST_GAIN,
+                                            max_turn_deg=SCREEN_DIAMOND_ASSIST_MAX_TURN_DEG,
+                                        )
+                                        if sd_nudge != 0.0:
+                                            nav_adapter.turn_deg(sd_nudge)
+                                            sd_note = (
+                                                f"sd_assist(off={sd['offset_x_norm']:+.2f},"
+                                                f"sd_turn={sd_nudge:.1f})"
+                                            )
+                            elif use_screen_diamond:
+                                sd = _nav_markers.detect_screen_quest_marker(im)
+                                if sd.get("found"):
+                                    sd_turn = _compute_screen_diamond_turn(sd["offset_x_norm"])
+                                    if cur_hdg >= 0:
+                                        goal_hdg = round((cur_hdg + sd_turn) % 360.0, 1)
+                                    sd_note = (
+                                        f"screen_diamond(off={sd['offset_x_norm']:+.2f},"
+                                        f"conf={sd['confidence']:.2f})"
+                                    )
+                                    goal = _NavGoal(kind="heading", heading_deg=goal_hdg)
+                                else:
+                                    goal = _NavGoal(kind="frontier")
+                            else:
+                                goal = _NavGoal(kind="frontier")
+
+                            nav_res = nav_controller.step(goal)
+                            status = nav_res.status
+                            plan_mode = str((nav_res.debug or {}).get("plan_mode") or "")
+                            if nav_res.heading_deg is not None:
+                                last_active_hdg = nav_res.heading_deg
+                            px_per_deg = nav_adapter.px_per_deg
+                            if nav_adapter.last_frame is not None:
+                                prev_im = nav_adapter.last_frame
+                            nav_detail = (
+                                f"{mm_note} delta={delta:.2f} stall={stall_streak}"
+                                f" status={status} action={nav_res.action}"
+                            )
+                            if plan_mode:
+                                nav_detail += f" plan={plan_mode}"
+                            if sd_note:
+                                nav_detail += f" {sd_note}"
+
+                            if status == "stopped":
+                                kw_b = str((nav_res.debug or {}).get("blocked_keyword") or "")
+                                stop_reason = f"blocked-f-prompt:{kw_b}"
+                                cli.note("safety_stop", state=state, reason=stop_reason)
+                                break
+                            if status == "need_teleport":
+                                cli.note("nav_need_teleport", state=state, reason=nav_detail)
+                                stall_streak = MAX_STALL_STREAK
+                                force_stall_recovery = True
+                                continue
+                            if status == "f_match":
+                                action_taken = f"nav_sprint(f_match:{nav_res.f_text or ''})"
+                            elif status == "arrived":
+                                action_taken = "nav_hold(arrived)"
+                            elif status in ("blocked", "no_geometry"):
+                                if status == "blocked" and plan_mode in ("blocked_no_frontier", "no_target"):
+                                    action_taken = "nav_hold(no_frontier_hold)"
+                                    time.sleep(0.15)
+                                else:
+                                    action_taken = f"nav_hold({status})"
+                            else:
+                                action_taken = f"nav_sprint({nav_res.action or status})"
+                            last_action = action_taken
+                            cli.note(action_taken, state=state, reason=nav_detail)
                         else:
                             use_screen_diamond = not getattr(args, "no_screen_diamond", False)
                             desired_hdg = None
@@ -2578,6 +2775,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-initial-map-goto", action="store_true", help="Skip one-time map quest-goto check when starting far from the objective")
     ap.add_argument("--no-screen-diamond", action="store_true", help="Disable screen-space yellow quest diamond fallback/assist steering")
     ap.add_argument("--legacy-blind-sprint", action="store_true", help="Fallback to legacy bare key_hold(w+shift, 800ms) instead of closed-loop sliced sprint")
+    ap.add_argument("--legacy-nav-branch", action="store_true", help="Use the pre-Phase-1 inline world navigation branch instead of scripts/nav LocalNavController")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument(
         "--stop-file",

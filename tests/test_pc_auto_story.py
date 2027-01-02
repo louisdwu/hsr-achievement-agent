@@ -752,6 +752,7 @@ class TestPCAutoStoryStallTurnAndMapGoto(unittest.TestCase):
                 no_focus=True,
                 no_initial_map_goto=True,
                 legacy_blind_sprint=True,
+                legacy_nav_branch=True,
                 dry_run=False,
                 stop_file=str(stop_file),
             )
@@ -759,7 +760,6 @@ class TestPCAutoStoryStallTurnAndMapGoto(unittest.TestCase):
                 mock.patch.object(pas, "classify_pc_state", return_value=world_info),
                 mock.patch.object(pas, "detect_minimap_quest_marker", return_value=None),
                 mock.patch.object(pas.tp, "teleport_via_quest_goto", return_value={"ok": True}) as tp_mock,
-                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
                 mock.patch("sys.stdout"),
             ):
                 rc = pas.run_loop(args, client=fake)
@@ -791,6 +791,7 @@ class TestPCAutoStoryStallTurnAndMapGoto(unittest.TestCase):
                 no_focus=True,
                 no_initial_map_goto=True,
                 legacy_blind_sprint=True,
+                legacy_nav_branch=True,
                 dry_run=False,
                 stop_file=str(stop_file),
             )
@@ -1835,6 +1836,7 @@ class TestPCAutoStoryScreenQuestDiamond(unittest.TestCase):
                 "--interval-s", "0",
                 "--no-focus",
                 "--no-initial-map-goto",
+                "--legacy-nav-branch",
                 "--stop-file", str(pathlib.Path(td) / "last_stop.json"),
                 *(["--no-screen-diamond"] if no_screen_diamond else []),
             ])
@@ -2512,6 +2514,7 @@ class TestPhase0NavHotfix(unittest.TestCase):
                 "--interval-s", "0",
                 "--no-focus",
                 "--no-initial-map-goto",
+                "--legacy-nav-branch",
                 "--stop-file", str(stop_file),
             ])
             with (
@@ -2551,6 +2554,7 @@ class TestPhase0NavHotfix(unittest.TestCase):
                 "--no-focus",
                 "--no-initial-map-goto",
                 "--legacy-blind-sprint",
+                "--legacy-nav-branch",
                 "--stop-file", str(pathlib.Path(td) / "last_stop.json"),
             ])
             with (
@@ -2570,6 +2574,207 @@ class TestPhase0NavHotfix(unittest.TestCase):
         mem.record_teleport(12, ok=True)
         self.assertTrue(mem.is_in_anchor_cooldown(26))
         self.assertFalse(mem.is_in_anchor_cooldown(32))
+
+
+class TestPCAutoStoryLocalNavControllerBranch(unittest.TestCase):
+    @staticmethod
+    def _world_info() -> dict:
+        return {
+            "state": "world",
+            "size": [1920, 1080],
+            "heading_deg": 0.0,
+            "heading_iou": 0.9,
+            "camera_deg": 0.0,
+            "camera_snr": 8.0,
+            "has_f": False,
+            "f_ratio": 0.0,
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+        }
+
+    @staticmethod
+    def _make_client() -> mock.MagicMock:
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        fake.capture_pil_image.return_value = Image.new("RGB", (1920, 1080), color=(40, 50, 60))
+        return fake
+
+    def _args(self, td: str, max_steps: int, extra: list[str] | None = None):
+        return pas.build_parser().parse_args([
+            "--max-steps", str(max_steps),
+            "--interval-s", "0",
+            "--no-focus",
+            "--no-initial-map-goto",
+            "--no-screen-diamond",
+            "--stop-file", str(pathlib.Path(td) / "last_stop.json"),
+            *(extra or []),
+        ])
+
+    def test_default_wires_controller_and_legacy_flag_falls_back(self):
+        from nav import NavGoal as _NG, NavStepResult as _NSR
+
+        fake = self._make_client()
+        controller = mock.MagicMock()
+        controller.step.return_value = _NSR(status="moving", action="move_astar", moved_px=5.0, debug={"plan_mode": "astar"})
+        adapter = mock.MagicMock()
+        emitted = []
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=self._world_info()),
+                mock.patch.object(pas, "detect_minimap_quest_marker", return_value=None),
+                mock.patch.object(pas, "_frame_delta", return_value=10.0),
+                mock.patch.object(pas, "_StoryNavAdapter", return_value=adapter) as adapter_cls,
+                mock.patch.object(pas, "_LocalNavController", return_value=controller) as ctrl_cls,
+                mock.patch.object(pas, "_emit", side_effect=emitted.append),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(self._args(td, 2), client=fake)
+            self.assertEqual(rc, 0)
+            adapter_cls.assert_called_once()
+            ctrl_cls.assert_called_once()
+            self.assertEqual(controller.step.call_count, 1)
+            goal = controller.step.call_args.args[0]
+            self.assertIsInstance(goal, _NG)
+            self.assertEqual(goal.kind, "frontier")
+            steps = [e for e in emitted if e.get("kind") == "step"]
+            self.assertEqual(steps[0]["action"], "nav_sprint(move_astar)")
+            for key in ("state", "action", "delta", "skip_clicks", "stall_streak", "ui_stuck"):
+                self.assertIn(key, steps[0])
+
+            # --legacy-nav-branch: no controller/adapter at all, inline planner runs.
+            adapter_cls.reset_mock()
+            ctrl_cls.reset_mock()
+            controller.step.reset_mock()
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=self._world_info()),
+                mock.patch.object(pas, "detect_minimap_quest_marker", return_value=None),
+                mock.patch.object(pas, "_frame_delta", return_value=10.0),
+                mock.patch.object(pas, "_StoryNavAdapter", return_value=adapter) as leg_adapter_cls,
+                mock.patch.object(pas, "_LocalNavController", return_value=controller) as leg_ctrl_cls,
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                rc2 = pas.run_loop(self._args(td, 2, ["--legacy-nav-branch"]), client=fake)
+            self.assertEqual(rc2, 0)
+            leg_adapter_cls.assert_not_called()
+            leg_ctrl_cls.assert_not_called()
+            controller.step.assert_not_called()
+            self.assertGreaterEqual(fake.send_action.call_count, 1)
+
+    def test_status_to_action_mapping_and_blocked_f_prompt(self):
+        from nav import NavStepResult as _NSR
+
+        fake = self._make_client()
+        controller = mock.MagicMock()
+        controller.step.side_effect = [
+            _NSR(status="moving", action="move_astar", moved_px=8.0, debug={"plan_mode": "astar"}),
+            _NSR(status="f_match", action="f_prompt_brake", f_text="调查", debug={"plan_mode": "astar"}),
+            _NSR(status="blocked", action="blocked_no_frontier", debug={"plan_mode": "blocked_no_frontier"}),
+            _NSR(status="stopped", action="f_blocked", debug={"blocked_keyword": "跃迁"}),
+        ]
+        adapter = mock.MagicMock()
+        adapter.last_frame = None
+        adapter.px_per_deg = 10.0
+        emitted = []
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=self._world_info()),
+                mock.patch.object(pas, "detect_minimap_quest_marker", return_value=None),
+                mock.patch.object(pas, "_frame_delta", return_value=10.0),
+                mock.patch.object(pas, "_StoryNavAdapter", return_value=adapter),
+                mock.patch.object(pas, "_LocalNavController", return_value=controller),
+                mock.patch.object(pas, "_emit", side_effect=emitted.append),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(self._args(td, 6), client=fake)
+            data = json.loads(stop_file.read_text(encoding="utf-8"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["reason"], "blocked-f-prompt:跃迁")
+        steps = [e for e in emitted if e.get("kind") == "step"]
+        self.assertEqual(
+            [e["action"] for e in steps],
+            [
+                "nav_sprint(move_astar)",
+                "nav_sprint(f_match:调查)",
+                "nav_hold(no_frontier_hold)",
+            ],
+        )
+        self.assertIn(
+            mock.call("safety_stop", state="world", reason="blocked-f-prompt:跃迁"),
+            fake.note.call_args_list,
+        )
+
+    def test_need_teleport_triggers_existing_quest_goto_chain(self):
+        from nav import NavStepResult as _NSR
+
+        fake = self._make_client()
+        controller = mock.MagicMock()
+        controller.step.return_value = _NSR(
+            status="need_teleport",
+            action="local_recovery_exhausted",
+            debug={"stall_streak": 4, "tangent_peels": 4},
+        )
+        adapter = mock.MagicMock()
+        adapter.last_frame = None
+        adapter.px_per_deg = 10.0
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=self._world_info()),
+                mock.patch.object(pas, "detect_minimap_quest_marker", return_value=None),
+                mock.patch.object(pas, "_frame_delta", return_value=10.0),
+                mock.patch.object(pas, "_StoryNavAdapter", return_value=adapter),
+                mock.patch.object(pas, "_LocalNavController", return_value=controller),
+                mock.patch.object(pas.tp, "teleport_via_quest_goto", return_value={"ok": True, "reason": "OK"}) as tp_mock,
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(self._args(td, 4), client=fake)
+            data = json.loads(stop_file.read_text(encoding="utf-8"))
+        self.assertEqual(rc, 0)
+        tp_mock.assert_called_once_with(backend="pc_bridge", pc_client=mock.ANY)
+        self.assertIn(
+            mock.call("nav_need_teleport", state="world", reason=mock.ANY),
+            fake.note.call_args_list,
+        )
+        self.assertEqual(data["recoveries"], 1)
+
+    def test_real_controller_receives_goal_from_minimap_marker(self):
+        from nav import NavGoal as _NG
+
+        fake = self._make_client()
+        spy_goals = []
+        real_cls = pas._LocalNavController
+
+        class _SpyController(real_cls):
+            def step(self, goal, **kwargs):
+                spy_goals.append(goal)
+                return super().step(goal, **kwargs)
+
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=self._world_info()),
+                mock.patch.object(pas, "detect_minimap_quest_marker", return_value={
+                    "xy": (120, 95),
+                    "dist_px": 20.0,
+                    "is_rim_clamped": False,
+                    "has_portal_badge": False,
+                }),
+                mock.patch.object(pas, "_LocalNavController", _SpyController),
+                mock.patch.object(pas, "_frame_delta", return_value=10.0),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(self._args(td, 2), client=fake)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(spy_goals), 1)
+        self.assertIsInstance(spy_goals[0], _NG)
+        self.assertEqual(spy_goals[0].kind, "point")
+        self.assertEqual(spy_goals[0].target_xy, (120, 95))
 
 
 if __name__ == "__main__":
