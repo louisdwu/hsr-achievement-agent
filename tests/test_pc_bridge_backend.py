@@ -281,5 +281,76 @@ class TestNavPCBridgeAndConfig(unittest.TestCase):
         sleep_mock.assert_not_called()
 
 
+class TestMoveLoopClosedLoop(unittest.TestCase):
+    def test_move_loop_breaks_early_on_f_prompt(self):
+        rpc = FakeBridgeRPC()
+        client = pcb.PCBridgeClient(send_fn=rpc, sleep_fn=lambda _: None)
+        states = iter([(False, ""), (True, "调查")])
+        res = nav_pc_bridge._move_loop(
+            client,
+            "w+shift",
+            800,
+            stop_on_f=True,
+            f_check_fn=lambda _im: next(states, (False, "")),
+        )
+        self.assertEqual(res["stopped"], "F_PROMPT")
+        self.assertEqual(res["f_text"], "调查")
+        self.assertEqual(res["batches"], 2)
+        self.assertIn("neutral " + json.dumps(rpc.target, ensure_ascii=False), rpc.calls)
+
+    def test_move_loop_blocked_f_takes_priority_over_target_filter(self):
+        rpc = FakeBridgeRPC()
+        client = pcb.PCBridgeClient(send_fn=rpc, sleep_fn=lambda _: None)
+        res = nav_pc_bridge._move_loop(
+            client,
+            "w+shift",
+            800,
+            stop_on_f=True,
+            f_targets=["宝箱"],  # would normally NOT match
+            f_check_fn=lambda _im: (True, "跃迁"),
+            is_blocked_f_fn=lambda t: (True, "跃迁") if "跃迁" in t else (False, None),
+        )
+        self.assertEqual(res["stopped"], "F_BLOCKED")
+        self.assertEqual(res["blocked_keyword"], "跃迁")
+        self.assertEqual(res["batches"], 1)
+
+    def test_move_loop_stall_early_on_zero_px_but_not_on_none(self):
+        rpc = FakeBridgeRPC()
+        client = pcb.PCBridgeClient(send_fn=rpc, sleep_fn=lambda _: None)
+        # Readable 0.0px motion twice -> STALL_EARLY
+        res_stall = nav_pc_bridge._move_loop(
+            client,
+            "w+shift",
+            1200,
+            stop_on_stall=True,
+            stall_check_interval_ms=150,
+            stall_min_px=1.5,
+            stall_patience=2,
+            motion_fn=lambda _a, _b: (0.0, 0.9),
+            anchor_im=Image.new("RGB", (64, 64), color=(20, 20, 20)),
+        )
+        self.assertEqual(res_stall["stopped"], "STALL_EARLY")
+        self.assertEqual(res_stall["batches"], 2)
+        self.assertEqual(res_stall["moved_px"], 0.0)
+
+        # Unreadable None must NEVER trigger STALL_EARLY (preserve pc-freeze-guard semantics)
+        rpc2 = FakeBridgeRPC()
+        client2 = pcb.PCBridgeClient(send_fn=rpc2, sleep_fn=lambda _: None)
+        res_none = nav_pc_bridge._move_loop(
+            client2,
+            "w+shift",
+            800,
+            stop_on_stall=True,
+            stall_check_interval_ms=150,
+            stall_min_px=1.5,
+            stall_patience=2,
+            motion_fn=lambda _a, _b: None,
+            anchor_im=Image.new("RGB", (64, 64), color=(20, 20, 20)),
+        )
+        self.assertEqual(res_none["stopped"], "TIME_UP")
+        self.assertIsNone(res_none["moved_px"])
+        self.assertGreaterEqual(res_none["mm_unreadable_checks"], 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

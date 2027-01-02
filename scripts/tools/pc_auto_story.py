@@ -21,6 +21,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass, field
 from datetime import datetime
 import io
 import json
@@ -128,6 +129,19 @@ TURN_DEADBAND_DEG = 16.0
 TURN_GAIN = 0.38
 TURN_MAX_DEG = 60.0
 INITIAL_MAP_GOTO_DIST_PX = 60.0
+# Phase 0: structured quest marker, dynamic obstacle disks, frontier exploration & sliced sprint.
+QUEST_RIM_CLAMP_DIST_PX = 66.0
+ANCHOR_COOLDOWN_STEPS = 20
+SPRINT_HOLD_MS = 800
+SPRINT_STALL_CHECK_MS = 250
+SPRINT_STALL_MIN_PX = 1.5
+SPRINT_STALL_PATIENCE = 2
+OBSTACLE_INJECT_DIST_PX = 8.0
+OBSTACLE_INJECT_RADIUS_PX = 7.0
+OBSTACLE_TTL_STEPS = 14
+BLOCKED_HEADING_TTL_STEPS = 12
+BLOCKED_HEADING_MERGE_DEG = 20.0
+BLOCKED_HEADING_SIGMA_DEG = 32.0
 # Screen-space yellow quest diamond detection (complements minimap A* navigation).
 # Calibrated in 1920x1080 PC client space (scaled via `_to_1080p_bgr`).
 SCREEN_DIAMOND_HSV_LOW = (14, 100, 135)
@@ -285,8 +299,211 @@ def detect_skip_confirm_dialog(im: Image.Image) -> dict[str, Any]:
     }
 
 
-def detect_minimap_gold_target(im: Image.Image) -> tuple[int, int] | None:
-    """Locate the golden quest diamond inside the minimap in normalized 200x200 space."""
+@dataclass
+class NavMemory:
+    """Lightweight session-scoped tactical memory for Phase 0 anti-blind-sprint.
+
+    All coordinates are normalized 200x200 minimap pixels centered at `mp.MM_CENTER`.
+    """
+
+    anchor_cooldown_steps: int = ANCHOR_COOLDOWN_STEPS
+    blocked_headings: list[dict[str, Any]] = field(default_factory=list)
+    local_obstacles: list[list[float]] = field(default_factory=list)  # [ox, oy, r, ttl]
+    last_teleport_step: int | None = None
+    last_teleport_ok: bool = False
+    teleport_count: int = 0
+
+    def record_blocked_heading(
+        self,
+        angle_deg: float,
+        *,
+        ttl: int = BLOCKED_HEADING_TTL_STEPS,
+        reason: str = "stall",
+    ) -> None:
+        ang = float(angle_deg) % 360.0
+        for item in self.blocked_headings:
+            if abs(nav_pc_bridge._angle_diff_deg(item["angle_deg"], ang)) <= BLOCKED_HEADING_MERGE_DEG:
+                item["angle_deg"] = round(ang, 1)
+                item["ttl"] = max(int(item["ttl"]), int(ttl))
+                item["max_ttl"] = max(int(item.get("max_ttl", ttl)), int(ttl))
+                item["reason"] = str(reason)
+                return
+        self.blocked_headings.append(
+            {
+                "angle_deg": round(ang, 1),
+                "ttl": int(ttl),
+                "max_ttl": max(1, int(ttl)),
+                "reason": str(reason),
+            }
+        )
+
+    def heading_penalty(self, angle_deg: float, *, sigma_deg: float = BLOCKED_HEADING_SIGMA_DEG) -> float:
+        if not self.blocked_headings or sigma_deg <= 0:
+            return 0.0
+        best = 0.0
+        for item in self.blocked_headings:
+            diff = abs(nav_pc_bridge._angle_diff_deg(item["angle_deg"], angle_deg))
+            if diff >= sigma_deg * 2.0:
+                continue
+            ttl_ratio = max(0.0, min(1.0, float(item["ttl"]) / max(1.0, float(item.get("max_ttl", BLOCKED_HEADING_TTL_STEPS)))))
+            ang_w = max(0.0, 1.0 - diff / (sigma_deg * 2.0))
+            best = max(best, ang_w * (0.4 + 0.6 * ttl_ratio))
+        return round(min(1.0, best), 4)
+
+    def inject_obstacle(
+        self,
+        heading_deg: float,
+        *,
+        dist_px: float = OBSTACLE_INJECT_DIST_PX,
+        radius: float = OBSTACLE_INJECT_RADIUS_PX,
+        ttl: int = OBSTACLE_TTL_STEPS,
+    ) -> None:
+        rad = math.radians(float(heading_deg))
+        ox = float(mp.MM_CENTER[0]) + math.sin(rad) * float(dist_px)
+        oy = float(mp.MM_CENTER[1]) - math.cos(rad) * float(dist_px)
+        for obs in self.local_obstacles:
+            if math.hypot(obs[0] - ox, obs[1] - oy) <= 4.0:
+                obs[0] = ox
+                obs[1] = oy
+                obs[2] = max(obs[2], float(radius))
+                obs[3] = max(obs[3], float(ttl))
+                return
+        self.local_obstacles.append([round(ox, 2), round(oy, 2), float(radius), float(ttl)])
+
+    def translate(self, dx: float, dy: float) -> None:
+        """Shift stored obstacle disks by `(-dx, -dy)` after player minimap displacement."""
+        if not self.local_obstacles:
+            return
+        max_r = float(mp.MM_INNER_RADIUS) + 20.0
+        kept: list[list[float]] = []
+        for ox, oy, r, ttl in self.local_obstacles:
+            nx = ox - float(dx)
+            ny = oy - float(dy)
+            if math.hypot(nx - mp.MM_CENTER[0], ny - mp.MM_CENTER[1]) <= max_r:
+                kept.append([round(nx, 2), round(ny, 2), r, ttl])
+        self.local_obstacles = kept
+
+    def tick(self) -> None:
+        self.local_obstacles = [[ox, oy, r, ttl - 1.0] for ox, oy, r, ttl in self.local_obstacles if ttl > 1.0]
+        next_hdgs: list[dict[str, Any]] = []
+        for item in self.blocked_headings:
+            nt = int(item["ttl"]) - 1
+            if nt > 0:
+                item["ttl"] = nt
+                next_hdgs.append(item)
+        self.blocked_headings = next_hdgs
+
+    def apply_to_walkable(
+        self,
+        walkable: np.ndarray,
+        *,
+        seed_xy: tuple[int, int] = mp.MM_CENTER,
+        protect_seed_px: float = 3.0,
+    ) -> np.ndarray:
+        if not self.local_obstacles:
+            return walkable
+        masked = walkable.copy()
+        h, w = masked.shape[:2]
+        yy, xx = np.ogrid[:h, :w]
+        protect = np.hypot(xx - float(seed_xy[0]), yy - float(seed_xy[1])) <= float(protect_seed_px)
+        for ox, oy, r, _ttl in self.local_obstacles:
+            disk = (xx - float(ox)) ** 2 + (yy - float(oy)) ** 2 <= float(r) ** 2
+            masked[disk & (~protect)] = False
+        return masked
+
+    def record_teleport(self, step: int, *, ok: bool = True) -> None:
+        self.last_teleport_step = int(step)
+        self.last_teleport_ok = bool(ok)
+        if ok:
+            self.teleport_count += 1
+
+    def is_in_anchor_cooldown(self, step: int) -> bool:
+        if self.last_teleport_step is None or not self.last_teleport_ok:
+            return False
+        return (int(step) - int(self.last_teleport_step)) < max(0, int(self.anchor_cooldown_steps))
+
+    def reset_obstacles(self) -> None:
+        self.local_obstacles.clear()
+        self.blocked_headings.clear()
+
+
+def _max_run_lengths(mask: np.ndarray) -> tuple[int, int, int]:
+    """Return `(max_h_run, max_v_run, best_right_v_run)` on a boolean 2D patch."""
+    if mask.size == 0 or not np.any(mask):
+        return 0, 0, 0
+    h, w = mask.shape
+    max_h = 0
+    for y in range(h):
+        run = 0
+        for x in range(w):
+            if mask[y, x]:
+                run += 1
+                if run > max_h:
+                    max_h = run
+            else:
+                run = 0
+    max_v = 0
+    right_v = 0
+    right_start = max(0, w - max(4, w // 3))
+    for x in range(w):
+        run = 0
+        col_max = 0
+        for y in range(h):
+            if mask[y, x]:
+                run += 1
+                if run > col_max:
+                    col_max = run
+            else:
+                run = 0
+        if col_max > max_v:
+            max_v = col_max
+        if x >= right_start and col_max > right_v:
+            right_v = col_max
+    return max_h, max_v, right_v
+
+
+def _has_portal_badge_pattern(white_patch: np.ndarray) -> bool:
+    """Conservatively detect a white `→|` exit badge (horizontal arrow + right vertical bar)."""
+    if white_patch.size == 0:
+        return False
+    total_w = int(white_patch.sum())
+    if total_w < 16:
+        return False
+    max_h, max_v, right_v = _max_run_lengths(white_patch)
+    # Must contain both a clear horizontal arrow shaft (>=5px) and a right-side vertical bar (>=4px).
+    return max_h >= 5 and max(max_v, right_v) >= 4 and right_v >= 4
+
+
+def _detect_portal_badge_around(
+    hsv: np.ndarray,
+    cx: int,
+    cy: int,
+    half_w: int,
+    half_h: int,
+) -> bool:
+    """Check bright white `→|` badge adjacent to a golden quest diamond (right / below-right)."""
+    ih, iw = hsv.shape[:2]
+    white = (hsv[:, :, 2] >= 200) & (hsv[:, :, 1] <= 65)
+    x1 = max(0, cx - max(8, half_w + 2))
+    x2 = min(iw, cx + max(12, half_w + 6))
+    y1 = max(0, cy - max(2, half_h // 2))
+    y2 = min(ih, cy + max(12, half_h + 7))
+    if x2 <= x1 or y2 <= y1:
+        return False
+    return _has_portal_badge_pattern(white[y1:y2, x1:x2])
+
+
+def detect_minimap_quest_marker(im: Image.Image) -> dict[str, Any] | None:
+    """Detect the golden quest diamond on the minimap with structured navigation semantics.
+
+    Returns dict in normalized 200x200 minimap space:
+      - `xy`: `(cx, cy)` int tuple
+      - `dist_px`: Euclidean distance from `mp.MM_CENTER`
+      - `is_rim_clamped`: True when pinned near the outer minimap ring (`dist_px >= 66.0`)
+      - `elevation`: `"same" | "up" | "down"`
+      - `has_portal_badge`: True when a crisp white `→|` exit badge sits beside the diamond
+      - `area`: contour area (float)
+    """
     mm_rgb = mp.crop_minimap_rgb(im)
     hsv = cv2.cvtColor(mm_rgb, cv2.COLOR_RGB2HSV)
     mask = cv2.inRange(hsv, np.array([15, 130, 170]), np.array([32, 255, 255]))
@@ -304,9 +521,361 @@ def detect_minimap_gold_target(im: Image.Image) -> tuple[int, int] | None:
         dist = math.hypot(cx - mp.MM_CENTER[0], cy - mp.MM_CENTER[1])
         if dist < 10.0 or dist > 95.0:
             continue
+        _, _, bw, bh = cv2.boundingRect(cnt)
         if best is None or area > best[0]:
-            best = (area, (int(round(cx)), int(round(cy))))
-    return best[1] if best else None
+            best = (area, cx, cy, dist, bw, bh)
+    if best is None:
+        return None
+    area, cx, cy, dist, bw, bh = best
+    cx_i, cy_i = int(round(cx)), int(round(cy))
+    half_w = max(4, bw // 2)
+    half_h = max(4, bh // 2)
+    has_portal_badge = _detect_portal_badge_around(hsv, cx_i, cy_i, half_w, half_h)
+    elev_raw = mp._classify_icon_elevation(mm_rgb, cx_i, cy_i, half_h)
+    if elev_raw == "above":
+        elevation = "up"
+    elif elev_raw == "below" and not has_portal_badge:
+        # Portal badge (`→|`) sits below-right of the diamond and must not be confused with `▼`.
+        elevation = "down"
+    else:
+        elevation = "same"
+    return {
+        "xy": (cx_i, cy_i),
+        "dist_px": round(dist, 2),
+        "is_rim_clamped": bool(dist >= QUEST_RIM_CLAMP_DIST_PX),
+        "elevation": elevation,
+        "has_portal_badge": bool(has_portal_badge),
+        "area": round(area, 1),
+    }
+
+
+def detect_minimap_gold_target(im: Image.Image) -> tuple[int, int] | None:
+    """Locate the golden quest diamond inside the minimap in normalized 200x200 space."""
+    marker = detect_minimap_quest_marker(im)
+    return marker["xy"] if marker is not None else None
+
+
+def detect_minimap_portal_icons(
+    im: Image.Image,
+    walkable: np.ndarray,
+) -> list[dict[str, Any]]:
+    """Detect standalone white `→|` entrance/portal icons near the walkable minimap region.
+
+    Excludes the centered player arrow (`r <= 15`) and outer minimap bezel (`r >= MM_INNER_RADIUS - 1`),
+    and requires conservative horizontal-arrow + right-vertical-bar geometry with dark contrast
+    so plain white wall borders are rejected.
+    """
+    mm_rgb = mp.crop_minimap_rgb(im)
+    hsv = cv2.cvtColor(mm_rgb, cv2.COLOR_RGB2HSV)
+    gray = cv2.cvtColor(mm_rgb, cv2.COLOR_RGB2GRAY)
+    h, w = hsv.shape[:2]
+    yy, xx = np.mgrid[:h, :w]
+    rr = np.hypot(xx - mp.MM_CENTER[0], yy - mp.MM_CENTER[1])
+    white = (
+        (rr >= 16.0)
+        & (rr <= float(mp.MM_INNER_RADIUS - 1))
+        & (hsv[:, :, 2] >= 210)
+        & (hsv[:, :, 1] <= 50)
+    )
+    if not np.any(white):
+        return []
+    # Bridge tiny 1-4px gap between the arrow `→` and vertical bar `|` (seen in real 200x200 crops).
+    joined = cv2.dilate(white.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 1)))
+    num_l, _, stats, centroids = cv2.connectedComponentsWithStats(joined, connectivity=8)
+    near_walkable = (
+        cv2.dilate(walkable.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))) > 0
+        if walkable is not None and walkable.size > 0 and np.any(walkable)
+        else np.zeros((h, w), dtype=bool)
+    )
+    icons: list[dict[str, Any]] = []
+    for lbl in range(1, num_l):
+        x = int(stats[lbl, cv2.CC_STAT_LEFT])
+        y = int(stats[lbl, cv2.CC_STAT_TOP])
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        if not (7 <= bw <= 22 and 6 <= bh <= 18):
+            continue
+        raw_patch = white[y : y + bh, x : x + bw]
+        w_area = int(raw_patch.sum())
+        if not (14 <= w_area <= 140):
+            continue
+        # Reject solid wall strips: fill ratio of `→|` stays moderate.
+        fill = w_area / float(max(1, bw * bh))
+        if fill > 0.65:
+            continue
+        max_h, _, right_v = _max_run_lengths(raw_patch)
+        if not (max_h >= 4 and right_v >= 4):
+            continue
+        cx = int(round(centroids[lbl][0]))
+        cy = int(round(centroids[lbl][1]))
+        if not (0 <= cx < w and 0 <= cy < h):
+            continue
+        if near_walkable.any() and not bool(near_walkable[cy, cx]):
+            continue
+        # Require dark contrast around the icon to reject bright exterior scenery.
+        x1, x2 = max(0, x - 2), min(w, x + bw + 2)
+        y1, y2 = max(0, y - 2), min(h, y + bh + 2)
+        dark_px = int((gray[y1:y2, x1:x2] < 95).sum())
+        if dark_px < 10:
+            continue
+        dist_px = float(math.hypot(cx - mp.MM_CENTER[0], cy - mp.MM_CENTER[1]))
+        conf = round(min(1.0, 0.45 + 0.04 * min(max_h, 8) + 0.04 * min(right_v, 8)), 3)
+        icons.append(
+            {
+                "xy": (cx, cy),
+                "dist_px": round(dist_px, 1),
+                "area": w_area,
+                "confidence": conf,
+            }
+        )
+    icons.sort(key=lambda it: (-it["confidence"], it["dist_px"]))
+    return icons
+
+
+def _bfs_geodesic(
+    walkable: np.ndarray,
+    seed_xy: tuple[int, int],
+) -> tuple[np.ndarray, dict[tuple[int, int], tuple[int, int]]]:
+    """4-connected BFS returning `(geo_dist_map, came_from)` from `seed_xy`."""
+    h, w = walkable.shape[:2]
+    geo = np.full((h, w), -1.0, dtype=np.float32)
+    came_from: dict[tuple[int, int], tuple[int, int]] = {}
+    sx, sy = max(0, min(w - 1, int(seed_xy[0]))), max(0, min(h - 1, int(seed_xy[1])))
+    if not bool(walkable[sy, sx]):
+        ys, xs = np.where(walkable)
+        if len(xs) == 0:
+            return geo, came_from
+        idx = int(np.argmin((xs - sx) ** 2 + (ys - sy) ** 2))
+        sx, sy = int(xs[idx]), int(ys[idx])
+    geo[sy, sx] = 0.0
+    q = [(sx, sy)]
+    head = 0
+    while head < len(q):
+        cx, cy = q[head]
+        head += 1
+        nd = geo[cy, cx] + 1.0
+        for nx, ny in ((cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)):
+            if 0 <= nx < w and 0 <= ny < h and bool(walkable[ny, nx]) and geo[ny, nx] < 0.0:
+                geo[ny, nx] = nd
+                came_from[(nx, ny)] = (cx, cy)
+                q.append((nx, ny))
+    return geo, came_from
+
+
+def pick_frontier_heading(
+    walkable: np.ndarray,
+    dist_map: np.ndarray,
+    seed_xy: tuple[int, int],
+    target_xy: tuple[int, int] | None,
+    *,
+    nav_mem: NavMemory | None = None,
+    portal_icons: list[dict[str, Any]] | None = None,
+    has_portal_badge: bool = False,
+    min_dist_px: float = 12.0,
+    min_clearance_px: float = 1.5,
+) -> dict[str, Any] | None:
+    """Choose a reachable corridor frontier heading via geodesic BFS (never blind wall-ram).
+
+    Scores reachable pixels with `dist >= min_dist_px` and `clearance >= min_clearance_px` by:
+      `1.8 * geo_progress + 0.8 * clearance_bonus + 0.9 * bearing_reduction + portal_bonus - 2.5 * blocked_penalty`.
+    Returns a dict with `heading_deg`, `target_xy`, `lookahead_xy`, `geo_dist`, `clearance`, `score`, or `None`.
+    """
+    if walkable is None or walkable.size == 0 or not np.any(walkable):
+        return None
+    if nav_mem is not None and nav_mem.local_obstacles:
+        eff_walk = nav_mem.apply_to_walkable(walkable, seed_xy=seed_xy)
+        eff_dist = cv2.distanceTransform(eff_walk.astype(np.uint8), cv2.DIST_L2, 5)
+        eff_dist = np.where(eff_walk, eff_dist, 0.0).astype(np.float32)
+    else:
+        eff_walk = walkable
+        eff_dist = dist_map
+
+    geo, came_from = _bfs_geodesic(eff_walk, seed_xy)
+    sx, sy = float(seed_xy[0]), float(seed_xy[1])
+    h, w = eff_walk.shape[:2]
+    yy, xx = np.mgrid[:h, :w]
+    euclid = np.hypot(xx - sx, yy - sy)
+
+    cand_mask = eff_walk & (geo > 0.0) & (euclid >= float(min_dist_px)) & (eff_dist >= float(min_clearance_px))
+    if not np.any(cand_mask):
+        cand_mask = eff_walk & (geo > 0.0) & (euclid >= 6.0) & (eff_dist >= 0.5)
+    if not np.any(cand_mask):
+        return None
+
+    cy, cx = np.where(cand_mask)
+    c_geo = geo[cy, cx]
+    c_clr = eff_dist[cy, cx]
+    c_dx = cx.astype(np.float32) - sx
+    c_dy = cy.astype(np.float32) - sy
+    c_hdg = (np.degrees(np.arctan2(c_dx, -c_dy)) + 360.0) % 360.0
+
+    # Aggregate best point per 15-degree heading sector for fast, stable scoring.
+    sector_ids = ((c_hdg + 7.5) // 15.0).astype(np.int32) % 24
+    target_hdg: float | None = None
+    d0 = 1.0
+    if target_xy is not None:
+        tx, ty = float(target_xy[0]), float(target_xy[1])
+        target_hdg = (math.degrees(math.atan2(tx - sx, -(ty - sy))) + 360.0) % 360.0
+        d0 = max(1.0, math.hypot(tx - sx, ty - sy))
+
+    best: dict[str, Any] | None = None
+    for sid in np.unique(sector_ids):
+        in_s = np.where(sector_ids == sid)[0]
+        # Prefer deep & clear pixels within the sector.
+        sub_rank = np.minimum(c_geo[in_s], 85.0) + np.minimum(c_clr[in_s], 10.0) * 3.0
+        pick = in_s[int(np.argmax(sub_rank))]
+        px, py = int(cx[pick]), int(cy[pick])
+        g_val = float(c_geo[pick])
+        clr_val = float(c_clr[pick])
+        hdg_val = float(c_hdg[pick])
+
+        geo_prog = min(g_val, 85.0) / 85.0
+        clr_bonus = min(clr_val, 10.0) / 10.0
+
+        bearing_score = 0.0
+        if target_hdg is not None and target_xy is not None:
+            ang_diff = abs(nav_pc_bridge._angle_diff_deg(hdg_val, target_hdg))
+            align = 1.0 - ang_diff / 180.0
+            d1 = math.hypot(float(target_xy[0]) - px, float(target_xy[1]) - py)
+            dist_gain = max(-0.5, min(1.0, (d0 - d1) / max(1.0, min(d0, 60.0))))
+            bearing_score = 0.55 * align + 0.45 * dist_gain
+
+        portal_bonus = 0.0
+        if has_portal_badge and portal_icons:
+            for pi in portal_icons:
+                pix, piy = pi["xy"]
+                if math.hypot(px - pix, py - piy) <= 14.0:
+                    portal_bonus = 0.35
+                    break
+
+        blocked_pen = nav_mem.heading_penalty(hdg_val) if nav_mem is not None else 0.0
+        score = 1.8 * geo_prog + 0.8 * clr_bonus + 0.9 * bearing_score + portal_bonus - 2.5 * blocked_pen
+
+        if best is None or score > best["score"]:
+            best = {
+                "target_xy": (px, py),
+                "geo_dist": round(g_val, 1),
+                "clearance": round(clr_val, 2),
+                "score": round(float(score), 3),
+                "blocked_penalty": round(float(blocked_pen), 3),
+            }
+
+    if best is None:
+        return None
+
+    # Trace BFS path back from winning frontier to pick a smooth lookahead heading around corners.
+    cur = best["target_xy"]
+    path = [cur]
+    while cur in came_from:
+        cur = came_from[cur]
+        path.append(cur)
+        if len(path) > 300:
+            break
+    path.reverse()
+    look_idx = min(len(path) - 1, 18) if len(path) > 1 else 0
+    lx, ly = path[look_idx]
+    dx = float(lx - seed_xy[0])
+    dy = float(ly - seed_xy[1])
+    if math.hypot(dx, dy) < 1.5:
+        lx, ly = best["target_xy"]
+        dx = float(lx - seed_xy[0])
+        dy = float(ly - seed_xy[1])
+    look_hdg = (math.degrees(math.atan2(dx, -dy)) + 360.0) % 360.0
+    best["lookahead_xy"] = (int(lx), int(ly))
+    best["heading_deg"] = round(look_hdg, 1)
+    return best
+
+
+def plan_world_heading(
+    im: Image.Image,
+    *,
+    marker: dict[str, Any] | None = None,
+    seg_info: dict[str, Any] | None = None,
+    portals: list[dict[str, Any]] | None = None,
+    nav_mem: NavMemory | None = None,
+    snap_radius: int = PLAN_SNAP_RADIUS,
+    heading_deg: float | None = None,
+) -> dict[str, Any]:
+    """Unified heading planner for live `pc_auto_story` and offline `nav_eval.py`.
+
+    Tries A* centerline planning first. When A* has no path (or when a rim-clamped
+    marker snaps into a recently blocked heading), switches to geodesic BFS frontier
+    exploration (`mode="frontier"`). Never emits blind straight-line `atan2` fallback.
+    """
+    if seg_info is None:
+        if heading_deg is None:
+            heading_deg, _ = obs_mod.detect_minimap_heading(im)
+        mm_rgb = mp.crop_minimap_rgb(im)
+        seg_info = mp.extract_walkable_mask(mm_rgb, heading_deg=heading_deg)
+    if not seg_info.get("has_geometry", False):
+        return {"mode": "no_geometry", "heading_deg": None, "astar_ok": False, "blind_fallback": False}
+
+    if marker is None:
+        marker = detect_minimap_quest_marker(im)
+    if marker is None:
+        return {"mode": "no_target", "heading_deg": None, "astar_ok": False, "blind_fallback": False}
+
+    walkable = seg_info["walkable"]
+    dist_map = seg_info["dist_map"]
+    seed_xy = tuple(seg_info.get("seed_xy", mp.MM_CENTER))
+    if nav_mem is not None and nav_mem.local_obstacles:
+        eff_walk = nav_mem.apply_to_walkable(walkable, seed_xy=seed_xy)
+        eff_dist = cv2.distanceTransform(eff_walk.astype(np.uint8), cv2.DIST_L2, 5)
+        eff_dist = np.where(eff_walk, eff_dist, 0.0).astype(np.float32)
+    else:
+        eff_walk = walkable
+        eff_dist = dist_map
+
+    tx, ty = int(marker["xy"][0]), int(marker["xy"][1])
+    snapped = mp.snap_to_walkable((tx, ty), eff_walk, eff_dist, max_radius=snap_radius)
+    segs: list[dict[str, Any]] = []
+    if snapped is not None:
+        path = mp.astar_centerline(eff_walk, eff_dist, seed_xy, snapped)
+        if path:
+            wps = mp.simplify_rdp(path, eps=3.2)
+            segs = mp.waypoints_to_nav_segments(wps)
+
+    if segs:
+        first_hdg = float(segs[0]["heading_deg"])
+        blocked_pen = nav_mem.heading_penalty(first_hdg) if nav_mem is not None else 0.0
+        # If marker is rim-clamped and A* keeps pointing into a blocked stub, explore frontier.
+        if not (marker.get("is_rim_clamped") and blocked_pen > 0.3):
+            return {
+                "mode": "astar",
+                "heading_deg": round(first_hdg, 1),
+                "astar_ok": True,
+                "blind_fallback": False,
+                "segments": segs,
+            }
+
+    if portals is None and marker.get("has_portal_badge"):
+        try:
+            portals = detect_minimap_portal_icons(im, eff_walk)
+        except Exception:
+            portals = []
+
+    frontier = pick_frontier_heading(
+        eff_walk,
+        eff_dist,
+        seed_xy,
+        (tx, ty),
+        nav_mem=nav_mem,
+        portal_icons=portals,
+        has_portal_badge=bool(marker.get("has_portal_badge")),
+    )
+    if frontier is not None:
+        return {
+            "mode": "frontier",
+            "heading_deg": frontier["heading_deg"],
+            "astar_ok": False,
+            "blind_fallback": False,
+            "frontier_score": frontier["score"],
+            "geo_dist": frontier["geo_dist"],
+            "target_xy": frontier["target_xy"],
+            "lookahead_xy": frontier["lookahead_xy"],
+        }
+
+    return {"mode": "blocked_no_frontier", "heading_deg": None, "astar_ok": False, "blind_fallback": False}
 
 
 def _get_quest_diamond_template() -> tuple[np.ndarray, np.ndarray]:
@@ -742,12 +1311,12 @@ def _get_minimap_ring_mask_and_window() -> tuple[np.ndarray, np.ndarray]:
     return _MINIMAP_RING_CACHE
 
 
-def _minimap_motion_px(im_a: Image.Image | None, im_b: Image.Image | None) -> tuple[float, float] | None:
-    """Estimate player displacement in 160x160 minimap px via ring-masked phase correlation.
+def _minimap_motion_vec(im_a: Image.Image | None, im_b: Image.Image | None) -> tuple[float, float, float] | None:
+    """Estimate player minimap displacement `(dx, dy, response)` in 160x160 minimap px.
 
     Masks out both the fixed outer circular bezel and the centered player arrow so
     terrain translation is measured cleanly even when the full-frame delta is high
-    from camera rotation. Returns ``(distance_px, response)`` or ``None`` if unreadable.
+    from camera rotation. Returns `None` if unreadable.
     """
     if im_a is None or im_b is None:
         return None
@@ -765,9 +1334,21 @@ def _minimap_motion_px(im_a: Image.Image | None, im_b: Image.Image | None) -> tu
         (dx, dy), response = cv2.phaseCorrelate(crops[0], crops[1])
         if not math.isfinite(response) or response < MINIMAP_CORR_MIN:
             return None
-        return float(math.hypot(dx, dy)), float(response)
+        return float(dx), float(dy), float(response)
     except Exception:
         return None
+
+
+def _minimap_motion_px(im_a: Image.Image | None, im_b: Image.Image | None) -> tuple[float, float] | None:
+    """Estimate player displacement in 160x160 minimap px via ring-masked phase correlation.
+
+    Returns ``(distance_px, response)`` or ``None`` if unreadable.
+    """
+    vec = _minimap_motion_vec(im_a, im_b)
+    if vec is None:
+        return None
+    dx, dy, response = vec
+    return float(math.hypot(dx, dy)), float(response)
 
 
 def _compute_damped_turn(
@@ -960,7 +1541,7 @@ class _InputRetryClient:
     """PCBridgeClient wrapper: on `requested input is already held by user`, release
     keys via neutral() and retry the same input action once before propagating."""
 
-    _RETRYABLE = frozenset({"key_hold", "click_at", "mouse_rel", "drag", "scroll_at"})
+    _RETRYABLE = frozenset({"key_hold", "click_at", "mouse_rel", "drag", "scroll_at", "send_action"})
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
@@ -1278,6 +1859,9 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
     photo_close_attempts = 0
     phone_close_attempts = 0
     last_phone_close_at = -1e9
+    nav_mem = NavMemory(anchor_cooldown_steps=ANCHOR_COOLDOWN_STEPS)
+    last_active_hdg: float | None = None
+    use_legacy_blind_sprint = bool(getattr(args, "legacy_blind_sprint", False))
     stop_reason = "max-steps"
     started = False
 
@@ -1550,12 +2134,9 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                             prev_im = None
                             continue
 
-                        target = detect_minimap_gold_target(im)
-                        target_dist = (
-                            math.hypot(target[0] - mp.MM_CENTER[0], target[1] - mp.MM_CENTER[1])
-                            if target is not None
-                            else None
-                        )
+                        marker = detect_minimap_quest_marker(im)
+                        target = marker["xy"] if marker is not None else None
+                        target_dist = marker["dist_px"] if marker is not None else None
                         if (
                             not getattr(args, "no_initial_map_goto", False)
                             and not initial_map_checked
@@ -1585,11 +2166,15 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                             freeze_turn_seen = False
                             prev_turn_err = None
                             prev_desired_hdg = None
+                            if rec.get("ok"):
+                                nav_mem.record_teleport(steps_run, ok=True)
+                                nav_mem.local_obstacles.clear()
                             continue
 
                         if not initial_map_checked and target_dist is not None and target_dist < INITIAL_MAP_GOTO_DIST_PX:
                             initial_map_checked = True
 
+                        nav_mem.tick()
                         mm_note = "mm=init"
                         mm_readable = False
                         if stall_anchor_im is None:
@@ -1619,12 +2204,20 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                                 if moved_px >= MINIMAP_MOVE_RESET_PX or delta >= STALL_DELTA_MIN:
                                     freeze_turn_seen = False
                                 if moved_px >= MINIMAP_MOVE_RESET_PX:
+                                    if nav_mem.local_obstacles:
+                                        vec = _minimap_motion_vec(stall_anchor_im, im)
+                                        if vec is not None:
+                                            scale_mm = float(mp.MM_SIZE) / 160.0
+                                            nav_mem.translate(vec[0] * scale_mm, vec[1] * scale_mm)
                                     stall_anchor_im = im
                                     stall_streak = 0
                                     peel_attempted_for_anchor = False
                                     backoff_attempted_for_anchor = False
                                 else:
                                     stall_streak += 1
+                                    if last_active_hdg is not None:
+                                        nav_mem.record_blocked_heading(last_active_hdg, reason="stall")
+                                        nav_mem.inject_obstacle(last_active_hdg)
                                     _snap("stall")
                                 mm_note = f"mm={moved_px:.1f}px@{mm_resp:.2f}"
                             else:
@@ -1677,9 +2270,45 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                             backoff_attempted_for_anchor = False
                             prev_turn_err = None
                             prev_desired_hdg = None
+                            if (
+                                marker is not None
+                                and mm_readable
+                                and nav_mem.is_in_anchor_cooldown(steps_run)
+                                and not freeze_turn_seen
+                            ):
+                                # Recently teleported back to this anchor and stuck again:
+                                # prefer tangential frontier escape instead of looping to the same anchor.
+                                if last_active_hdg is not None:
+                                    nav_mem.record_blocked_heading(last_active_hdg, ttl=16, reason="anchor_cooldown")
+                                    nav_mem.inject_obstacle(last_active_hdg, ttl=16)
+                                esc_turn = UNSTUCK_BACKOFF_TURN_DEG * peel_dir
+                                try:
+                                    seg_esc = mp.extract_walkable_mask(mp.crop_minimap_rgb(im), heading_deg=info["heading_deg"])
+                                    fr_esc = pick_frontier_heading(
+                                        seg_esc["walkable"],
+                                        seg_esc["dist_map"],
+                                        tuple(seg_esc.get("seed_xy", mp.MM_CENTER)),
+                                        target,
+                                        nav_mem=nav_mem,
+                                    )
+                                    cur_esc = info["camera_deg"] if info["camera_deg"] >= 0 and info["camera_snr"] >= 4.0 else info["heading_deg"]
+                                    if fr_esc is not None and cur_esc >= 0:
+                                        esc_turn = nav_pc_bridge._angle_diff_deg(cur_esc, fr_esc["heading_deg"])
+                                except Exception:
+                                    pass
+                                cli.key_hold("s+shift", hold_ms=UNSTUCK_BACKOFF_HOLD_MS, post_ms=150)
+                                nav_pc_bridge._turn_deg(cli, esc_turn, px_per_deg)
+                                freeze_turn_seen = True
+                                peel_dir = -peel_dir
+                                action_taken = f"anchor_cooldown_escape(deg={esc_turn:.0f})"
+                                last_action = action_taken
+                                cli.note(action_taken, state=state, reason=f"{mm_note} attempt={recoveries}/{MAX_RECOVERIES}")
+                                continue
                             cli.note("recover_quest_goto", state=state, reason=f"stall attempt {recoveries}/{MAX_RECOVERIES} {mm_note}")
                             rec = tp.teleport_via_quest_goto(backend="pc_bridge", pc_client=cli)
                             if rec.get("ok"):
+                                nav_mem.record_teleport(steps_run, ok=True)
+                                nav_mem.local_obstacles.clear()
                                 action_taken = "teleport_quest_goto_ok"
                             else:
                                 if freeze_turn_seen:
@@ -1756,16 +2385,87 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                             plan_note = "no_target_forward"
                             turn_note = ""
                             if target is not None:
-                                plan, _ = mp.plan_from_pil(im, target=target, snap_radius=PLAN_SNAP_RADIUS, render_diag=False)
-                                segs = plan.get("segments") or []
-                                if segs:
-                                    desired_hdg = float(segs[0]["heading_deg"])
-                                    plan_note = f"astar_hdg={desired_hdg:.1f}"
+                                segs: list[dict[str, Any]] = []
+                                seg_cache: dict[str, Any] | None = None
+                                if nav_mem.local_obstacles:
+                                    try:
+                                        seg_cache = mp.extract_walkable_mask(
+                                            mp.crop_minimap_rgb(im),
+                                            heading_deg=info["heading_deg"],
+                                        )
+                                        if seg_cache.get("has_geometry", False):
+                                            seed_obs = tuple(seg_cache.get("seed_xy", mp.MM_CENTER))
+                                            eff_w = nav_mem.apply_to_walkable(seg_cache["walkable"], seed_xy=seed_obs)
+                                            eff_d = cv2.distanceTransform(eff_w.astype(np.uint8), cv2.DIST_L2, 5)
+                                            eff_d = np.where(eff_w, eff_d, 0.0).astype(np.float32)
+                                            snapped_obs = mp.snap_to_walkable(target, eff_w, eff_d, max_radius=PLAN_SNAP_RADIUS)
+                                            if snapped_obs is not None:
+                                                path_obs = mp.astar_centerline(eff_w, eff_d, seed_obs, snapped_obs)
+                                                if path_obs:
+                                                    segs = mp.waypoints_to_nav_segments(mp.simplify_rdp(path_obs, eps=3.2))
+                                    except Exception:
+                                        segs = []
                                 else:
-                                    ox = target[0] - mp.MM_CENTER[0]
-                                    oy = target[1] - mp.MM_CENTER[1]
-                                    desired_hdg = (math.degrees(math.atan2(ox, -oy)) + 360.0) % 360.0
-                                    plan_note = f"fallback_hdg={desired_hdg:.1f}"
+                                    plan, _ = mp.plan_from_pil(im, target=target, snap_radius=PLAN_SNAP_RADIUS, render_diag=False)
+                                    segs = plan.get("segments") or []
+                                segs_blocked_rim = False
+                                if segs:
+                                    cand_hdg = float(segs[0]["heading_deg"])
+                                    if (
+                                        marker is not None
+                                        and marker.get("is_rim_clamped")
+                                        and nav_mem.heading_penalty(cand_hdg) > 0.3
+                                    ):
+                                        segs_blocked_rim = True
+                                    else:
+                                        desired_hdg = cand_hdg
+                                        plan_note = f"astar_hdg={desired_hdg:.1f}"
+                                if not segs or segs_blocked_rim:
+                                    # Never blind-sprint straight toward a rim-clamped/blocked marker!
+                                    # Use geodesic BFS frontier exploration over walkable - local_obstacles.
+                                    try:
+                                        seg_fr = seg_cache or mp.extract_walkable_mask(
+                                            mp.crop_minimap_rgb(im),
+                                            heading_deg=info["heading_deg"],
+                                        )
+                                        portals_fr = (
+                                            detect_minimap_portal_icons(im, seg_fr["walkable"])
+                                            if (marker is not None and marker.get("has_portal_badge"))
+                                            else []
+                                        )
+                                        fr = pick_frontier_heading(
+                                            seg_fr["walkable"],
+                                            seg_fr["dist_map"],
+                                            tuple(seg_fr.get("seed_xy", mp.MM_CENTER)),
+                                            target,
+                                            nav_mem=nav_mem,
+                                            portal_icons=portals_fr,
+                                            has_portal_badge=bool(marker and marker.get("has_portal_badge")),
+                                        )
+                                    except Exception:
+                                        fr = None
+                                        portals_fr = []
+                                    if fr is not None:
+                                        desired_hdg = float(fr["heading_deg"])
+                                        plan_note = f"frontier_hdg={desired_hdg:.1f}(sc={fr['score']:.2f})"
+                                    elif portals_fr:
+                                        px_p, py_p = portals_fr[0]["xy"]
+                                        desired_hdg = (math.degrees(math.atan2(px_p - mp.MM_CENTER[0], -(py_p - mp.MM_CENTER[1]))) + 360.0) % 360.0
+                                        plan_note = f"portal_hdg={desired_hdg:.1f}"
+                                    elif use_screen_diamond:
+                                        sd = detect_screen_quest_diamond(im)
+                                        if sd.get("found"):
+                                            prev_turn_err = None
+                                            prev_desired_hdg = None
+                                            sd_turn = _compute_screen_diamond_turn(sd["offset_x_norm"])
+                                            if sd_turn != 0.0:
+                                                nav_pc_bridge._turn_deg(cli, sd_turn, px_per_deg)
+                                                freeze_turn_seen = True
+                                            plan_note = f"no_frontier_sd(off={sd['offset_x_norm']:+.2f})"
+                                        else:
+                                            plan_note = "no_frontier_hold"
+                                    else:
+                                        plan_note = "no_frontier_hold"
                                 step_turn = 0.0
                                 if desired_hdg is not None:
                                     cur = info["camera_deg"] if info["camera_deg"] >= 0 and info["camera_snr"] >= 4.0 else info["heading_deg"]
@@ -1831,10 +2531,75 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                                         f"conf={sd['confidence']:.2f})"
                                     )
                                     turn_note = f" sd_turn={sd_turn:.1f}{adapt_note}"
-                            cli.key_hold("w+shift", hold_ms=800, post_ms=150)
-                            action_taken = f"nav_sprint({plan_note})"
-                            last_action = action_taken
-                            cli.note(action_taken, state=state, reason=f"{mm_note} delta={delta:.2f} stall={stall_streak}{turn_note}")
+                            cur_cam_hdg = (
+                                info["camera_deg"]
+                                if info["camera_deg"] >= 0 and info["camera_snr"] >= 4.0
+                                else info["heading_deg"]
+                            )
+                            last_active_hdg = desired_hdg if desired_hdg is not None else (cur_cam_hdg if cur_cam_hdg >= 0 else None)
+                            if plan_note == "no_frontier_hold":
+                                # Avoid blind wall-ramming when no navigable frontier exists.
+                                time.sleep(0.15)
+                                action_taken = f"nav_hold({plan_note})"
+                                last_action = action_taken
+                                cli.note(action_taken, state=state, reason=f"{mm_note} delta={delta:.2f} stall={stall_streak}{turn_note}")
+                            elif use_legacy_blind_sprint:
+                                cli.key_hold("w+shift", hold_ms=SPRINT_HOLD_MS, post_ms=150)
+                                action_taken = f"nav_sprint({plan_note})"
+                                last_action = action_taken
+                                cli.note(action_taken, state=state, reason=f"{mm_note} delta={delta:.2f} stall={stall_streak}{turn_note}")
+                            else:
+                                in_f_cooldown = f_cooldown_steps > 0
+
+                                def _sprint_f_check(cur_im: Image.Image) -> tuple[bool, str]:
+                                    has_f_now, _ = obs_mod.detect_f_prompt(cur_im)
+                                    if not has_f_now:
+                                        return False, ""
+                                    txt_now = obs_mod.ocr_f_prompt_text(cur_im) or ""
+                                    blocked_now, _ = ui_coords.is_blocked_text(txt_now)
+                                    if blocked_now:
+                                        return True, txt_now
+                                    if in_f_cooldown:
+                                        # During F-loop cooldown, ignore safe repeatable prompts.
+                                        return False, ""
+                                    return True, txt_now
+
+                                sprint_res = nav_pc_bridge._move_loop(
+                                    cli,
+                                    "w+shift",
+                                    SPRINT_HOLD_MS,
+                                    stop_on_f=True,
+                                    stop_on_stall=True,
+                                    stall_check_interval_ms=SPRINT_STALL_CHECK_MS,
+                                    stall_min_px=SPRINT_STALL_MIN_PX,
+                                    stall_patience=SPRINT_STALL_PATIENCE,
+                                    f_check_fn=_sprint_f_check,
+                                    motion_fn=_minimap_motion_px,
+                                    is_blocked_f_fn=ui_coords.is_blocked_text,
+                                    anchor_im=im,
+                                )
+                                stopped_tag = str(sprint_res.get("stopped") or "TIME_UP")
+                                if stopped_tag == "F_BLOCKED":
+                                    kw_b = str(sprint_res.get("blocked_keyword") or "")
+                                    stop_reason = f"blocked-f-prompt:{kw_b}"
+                                    cli.note("safety_stop", state=state, reason=stop_reason)
+                                    break
+                                if stopped_tag == "STALL_EARLY" and last_active_hdg is not None:
+                                    nav_mem.record_blocked_heading(last_active_hdg, reason="stall_early")
+                                    nav_mem.inject_obstacle(last_active_hdg)
+                                if sprint_res.get("last_frame") is not None:
+                                    prev_im = sprint_res["last_frame"]
+                                stop_suffix = f",{stopped_tag.lower()}" if stopped_tag != "TIME_UP" else ""
+                                action_taken = f"nav_sprint({plan_note}{stop_suffix})"
+                                last_action = action_taken
+                                cli.note(
+                                    action_taken,
+                                    state=state,
+                                    reason=(
+                                        f"{mm_note} delta={delta:.2f} stall={stall_streak}"
+                                        f" batches={sprint_res.get('batches', 0)} stopped={stopped_tag}{turn_note}"
+                                    ),
+                                )
 
                 elif state == "photo_success" and photo_close_attempts < 1:
                     photo_close_attempts += 1
@@ -2008,6 +2773,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-focus", action="store_true", help="Do not focus the game window on startup")
     ap.add_argument("--no-initial-map-goto", action="store_true", help="Skip one-time map quest-goto check when starting far from the objective")
     ap.add_argument("--no-screen-diamond", action="store_true", help="Disable screen-space yellow quest diamond fallback/assist steering")
+    ap.add_argument("--legacy-blind-sprint", action="store_true", help="Fallback to legacy bare key_hold(w+shift, 800ms) instead of closed-loop sliced sprint")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument(
         "--stop-file",

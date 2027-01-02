@@ -9,6 +9,7 @@ import types
 import unittest
 from unittest import mock
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -438,12 +439,13 @@ class TestPCAutoStoryStopHandoff(unittest.TestCase):
                 interval_s=0.0,
                 no_skip=False,
                 no_initial_map_goto=True,
+                legacy_blind_sprint=True,
                 dry_run=False,
                 stop_file=str(stop_file),
             )
             with (
                 mock.patch.object(pas, "classify_pc_state", return_value=world_info),
-                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                mock.patch.object(pas, "detect_minimap_quest_marker", return_value=None),
                 mock.patch.object(pas.tp, "teleport_via_quest_goto", return_value={"ok": True}) as tp_mock,
                 mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=RuntimeError("ocr boom")),
                 mock.patch("sys.stdout"),
@@ -749,12 +751,13 @@ class TestPCAutoStoryStallTurnAndMapGoto(unittest.TestCase):
                 no_skip=False,
                 no_focus=True,
                 no_initial_map_goto=True,
+                legacy_blind_sprint=True,
                 dry_run=False,
                 stop_file=str(stop_file),
             )
             with (
                 mock.patch.object(pas, "classify_pc_state", return_value=world_info),
-                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                mock.patch.object(pas, "detect_minimap_quest_marker", return_value=None),
                 mock.patch.object(pas.tp, "teleport_via_quest_goto", return_value={"ok": True}) as tp_mock,
                 mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
                 mock.patch("sys.stdout"),
@@ -787,12 +790,13 @@ class TestPCAutoStoryStallTurnAndMapGoto(unittest.TestCase):
                 no_skip=False,
                 no_focus=True,
                 no_initial_map_goto=True,
+                legacy_blind_sprint=True,
                 dry_run=False,
                 stop_file=str(stop_file),
             )
             with (
                 mock.patch.object(pas, "classify_pc_state", return_value=world_info),
-                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                mock.patch.object(pas, "detect_minimap_quest_marker", return_value=None),
                 mock.patch.object(pas, "_frame_delta", return_value=10.0),
                 mock.patch.object(pas, "_emit", side_effect=emitted.append),
                 mock.patch.object(pas.tp, "teleport_via_quest_goto", return_value={"ok": True}) as teleport_mock,
@@ -864,7 +868,7 @@ class TestPCAutoStoryStallTurnAndMapGoto(unittest.TestCase):
             )
             with (
                 mock.patch.object(pas, "classify_pc_state", return_value=world_info),
-                mock.patch.object(pas, "detect_minimap_gold_target", return_value=(147, 142)),
+                mock.patch.object(pas, "detect_minimap_quest_marker", return_value={"xy": (147, 142), "dist_px": 63.1, "is_rim_clamped": False, "elevation": "same", "has_portal_badge": False, "area": 40.0}),
                 mock.patch.object(pas.tp, "teleport_via_quest_goto", return_value={"ok": True, "reason": "OK"}) as tp_mock,
                 mock.patch.object(pas.mp, "plan_from_pil", return_value=({"segments": []}, None)),
                 mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
@@ -894,7 +898,7 @@ class TestPCAutoStoryStallTurnAndMapGoto(unittest.TestCase):
             )
             with (
                 mock.patch.object(pas, "classify_pc_state", return_value=world_info),
-                mock.patch.object(pas, "detect_minimap_gold_target", return_value=(116, 112)),
+                mock.patch.object(pas, "detect_minimap_quest_marker", return_value={"xy": (116, 112), "dist_px": 20.0, "is_rim_clamped": False, "elevation": "same", "has_portal_badge": False, "area": 40.0}),
                 mock.patch.object(pas.tp, "teleport_via_quest_goto", return_value={"ok": True, "reason": "OK"}) as tp_mock,
                 mock.patch.object(pas.mp, "plan_from_pil", return_value=({"segments": []}, None)),
                 mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
@@ -1081,7 +1085,7 @@ class TestPCAutoStoryCaptureFreezeGuard(unittest.TestCase):
             )
             with (
                 mock.patch.object(pas, "classify_pc_state", return_value=self._world_info()),
-                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                mock.patch.object(pas, "detect_minimap_quest_marker", return_value=None),
                 mock.patch.object(pas, "_minimap_motion_px", return_value=None),
                 mock.patch.object(pas.tp, "teleport_via_quest_goto", return_value={"ok": True}) as tp_mock,
                 mock.patch.object(pas.time, "sleep"),
@@ -1123,7 +1127,7 @@ class TestPCAutoStoryCaptureFreezeGuard(unittest.TestCase):
             )
             with (
                 mock.patch.object(pas, "classify_pc_state", return_value=self._world_info()),
-                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                mock.patch.object(pas, "detect_minimap_quest_marker", return_value=None),
                 # Minimap readable but terrain never moves (frozen frame).
                 mock.patch.object(pas, "_minimap_motion_px", return_value=(0.0, 0.9)),
                 mock.patch.object(pas.tp, "teleport_via_quest_goto", return_value={"ok": False, "reason": "MAP_FAIL"}) as tp_mock,
@@ -1307,16 +1311,16 @@ class TestPCAutoStoryFLoopGuard(unittest.TestCase):
             with (
                 mock.patch.object(pas, "classify_pc_state", return_value=self._world_f_info(True)),
                 mock.patch.object(pas.obs_mod, "ocr_f_prompt_text", side_effect=ocr_texts),
-                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                mock.patch.object(pas, "detect_minimap_quest_marker", return_value=None),
                 mock.patch.object(pas, "_emit", side_effect=emitted.append),
                 mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
             ):
                 rc = pas.run_loop(self._run_args(td, 7), client=fake)
         self.assertEqual(rc, 0)
         keys = [c.args[0] for c in fake.key_hold.call_args_list]
-        # 3 consecutive F presses -> cooldown triggers on step 3 (presses V) -> steps 4..6 run nav_sprint (w+shift)
+        # 3 consecutive F presses -> cooldown triggers on step 3 (presses V) -> steps 4..6 run closed-loop nav_sprint (send_action)
         self.assertEqual(keys[:4], ["f", "f", "f", "v"])
-        self.assertIn("w+shift", keys[4:])
+        self.assertGreaterEqual(fake.send_action.call_count, 1)
         cooldown_notes = [c for c in fake.note.call_args_list if c.args and c.args[0] == "f_loop_cooldown"]
         self.assertGreaterEqual(len(cooldown_notes), 3)
         # During cooldown navigation steps, stall_streak must NOT be zeroed out by F presses.
@@ -1334,7 +1338,7 @@ class TestPCAutoStoryFLoopGuard(unittest.TestCase):
             with (
                 mock.patch.object(pas, "classify_pc_state", return_value=self._world_f_info(True)),
                 mock.patch.object(pas.obs_mod, "ocr_f_prompt_text", return_value="调查"),
-                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                mock.patch.object(pas, "detect_minimap_quest_marker", return_value=None),
                 mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
                 mock.patch("sys.stdout"),
             ):
@@ -1360,12 +1364,13 @@ class TestPCAutoStoryFLoopGuard(unittest.TestCase):
             with (
                 mock.patch.object(pas, "classify_pc_state", side_effect=states_a),
                 mock.patch.object(pas.obs_mod, "ocr_f_prompt_text", return_value="调查"),
-                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                mock.patch.object(pas, "detect_minimap_quest_marker", return_value=None),
                 mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
                 mock.patch("sys.stdout"),
             ):
                 self.assertEqual(pas.run_loop(self._run_args(td, 6), client=fake_a), 0)
-        self.assertEqual([c.args[0] for c in fake_a.key_hold.call_args_list], ["f", "f", "f", "v", "w+shift", "f"])
+        self.assertEqual([c.args[0] for c in fake_a.key_hold.call_args_list], ["f", "f", "f", "v", "f"])
+        self.assertGreaterEqual(fake_a.send_action.call_count, 1)
 
         # Case B: entering ui_or_dialogue resets cooldown and streak
         fake_b = mock.MagicMock()
@@ -1383,7 +1388,7 @@ class TestPCAutoStoryFLoopGuard(unittest.TestCase):
             with (
                 mock.patch.object(pas, "classify_pc_state", side_effect=states_b),
                 mock.patch.object(pas.obs_mod, "ocr_f_prompt_text", return_value="调查"),
-                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                mock.patch.object(pas, "detect_minimap_quest_marker", return_value=None),
                 mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
                 mock.patch("sys.stdout"),
             ):
@@ -1401,7 +1406,7 @@ class TestPCAutoStoryFLoopGuard(unittest.TestCase):
             with (
                 mock.patch.object(pas, "classify_pc_state", return_value=self._world_f_info(True)),
                 mock.patch.object(pas.obs_mod, "ocr_f_prompt_text", side_effect=ocr_texts),
-                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                mock.patch.object(pas, "detect_minimap_quest_marker", return_value=None),
                 mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
                 mock.patch("sys.stdout"),
             ):
@@ -1833,9 +1838,21 @@ class TestPCAutoStoryScreenQuestDiamond(unittest.TestCase):
                 "--stop-file", str(pathlib.Path(td) / "last_stop.json"),
                 *(["--no-screen-diamond"] if no_screen_diamond else []),
             ])
+            marker_val = (
+                {
+                    "xy": (int(target[0]), int(target[1])),
+                    "dist_px": round(float(((target[0] - 100) ** 2 + (target[1] - 100) ** 2) ** 0.5), 2),
+                    "is_rim_clamped": False,
+                    "elevation": "same",
+                    "has_portal_badge": False,
+                    "area": 40.0,
+                }
+                if target is not None
+                else None
+            )
             with (
                 mock.patch.object(pas, "classify_pc_state", return_value=world_info),
-                mock.patch.object(pas, "detect_minimap_gold_target", return_value=target),
+                mock.patch.object(pas, "detect_minimap_quest_marker", return_value=marker_val),
                 mock.patch.object(pas, "detect_screen_quest_diamond", return_value=sd_val) as sd_mock,
                 mock.patch.object(pas, "_verify_turn_overshoot", side_effect=lambda _c, _d, _p, ppd: (ppd, "")),
                 mock.patch.object(pas.nav_pc_bridge, "_turn_deg") as turn_mock,
@@ -1859,7 +1876,8 @@ class TestPCAutoStoryScreenQuestDiamond(unittest.TestCase):
         self.assertLessEqual(turn_deg, pas.SCREEN_DIAMOND_MAX_TURN_DEG)
         step_actions = [e["action"] for e in emitted if e.get("kind") == "step"]
         self.assertTrue(any("screen_diamond(" in a for a in step_actions), msg=step_actions)
-        self.assertEqual([c.args[0] for c in fake.key_hold.call_args_list], ["v", "w+shift"])
+        self.assertEqual([c.args[0] for c in fake.key_hold.call_args_list], ["v"])
+        self.assertGreaterEqual(fake.send_action.call_count, 1)
 
     def test_world_minimap_lost_centered_diamond_walks_straight(self):
         fake, sd_mock, turn_mock, emitted = self._run_world_steps(
@@ -1870,7 +1888,8 @@ class TestPCAutoStoryScreenQuestDiamond(unittest.TestCase):
         turn_mock.assert_not_called()
         step_actions = [e["action"] for e in emitted if e.get("kind") == "step"]
         self.assertTrue(any("screen_diamond(" in a for a in step_actions), msg=step_actions)
-        self.assertEqual([c.args[0] for c in fake.key_hold.call_args_list], ["v", "w+shift"])
+        self.assertEqual([c.args[0] for c in fake.key_hold.call_args_list], ["v"])
+        self.assertGreaterEqual(fake.send_action.call_count, 1)
 
     def test_world_no_screen_diamond_flag_disables_fallback_and_assist(self):
         # Fallback disabled when minimap lost
@@ -2328,7 +2347,7 @@ class TestPCAutoStoryUnstuckBackoff(unittest.TestCase):
             ])
             with (
                 mock.patch.object(pas, "classify_pc_state", return_value=self._world_info()),
-                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                mock.patch.object(pas, "detect_minimap_quest_marker", return_value=None),
                 mock.patch.object(pas, "_minimap_motion_px", return_value=(0.0, 0.85)),
                 mock.patch.object(pas, "_frame_delta", return_value=12.0),  # real corner motion/sway
                 mock.patch.object(pas.nav_pc_bridge, "_turn_deg") as turn_mock,
@@ -2368,7 +2387,7 @@ class TestPCAutoStoryUnstuckBackoff(unittest.TestCase):
                     ])
                     with (
                         mock.patch.object(pas, "classify_pc_state", return_value=self._world_info()),
-                        mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                        mock.patch.object(pas, "detect_minimap_quest_marker", return_value=None),
                         mock.patch.object(pas, "_minimap_motion_px", return_value=mm_val),
                         mock.patch.object(pas.tp, "teleport_via_quest_goto", return_value={"ok": False, "reason": "MAP_FAIL"}),
                         mock.patch.object(pas.time, "sleep"),
@@ -2381,6 +2400,176 @@ class TestPCAutoStoryUnstuckBackoff(unittest.TestCase):
                 self.assertEqual(data["reason"], "capture-frozen")
                 s_shift_calls = [c for c in fake.key_hold.call_args_list if c.args and c.args[0] == "s+shift"]
                 self.assertEqual(s_shift_calls, [])
+
+
+class TestPhase0NavHotfix(unittest.TestCase):
+    @staticmethod
+    def _wrap_minimap_into_1080p(mm_rgb: np.ndarray) -> Image.Image:
+        canvas = Image.new("RGB", (1920, 1080), (20, 24, 30))
+        mm_pil = Image.fromarray(mm_rgb).resize((240, 240), Image.BILINEAR)
+        canvas.paste(mm_pil, (21, 32))
+        return canvas
+
+    def test_quest_marker_semantics_and_gold_target_compat(self):
+        # 1. Rim-clamped gold diamond with white `→|` badge below-right
+        mm_badge = np.full((200, 200, 3), (45, 45, 52), dtype=np.uint8)
+        diam = np.array([[140, 29], [146, 35], [140, 41], [134, 35]], dtype=np.int32)
+        cv2.fillPoly(mm_badge, [diam], (255, 210, 40))
+        # Draw white horizontal arrow + right vertical bar (→|)
+        mm_badge[42:44, 134:143] = (248, 248, 248)
+        mm_badge[38:47, 145:147] = (248, 248, 248)
+        im_badge = self._wrap_minimap_into_1080p(mm_badge)
+        m = pas.detect_minimap_quest_marker(im_badge)
+        self.assertIsNotNone(m)
+        self.assertTrue(m["is_rim_clamped"])
+        self.assertTrue(m["has_portal_badge"])
+        self.assertEqual(m["elevation"], "same")
+        self.assertEqual(pas.detect_minimap_gold_target(im_badge), m["xy"])
+
+        # 2. Ordinary near-center gold diamond with white up-chevron ▲ (NO portal badge)
+        mm_up = np.full((200, 200, 3), (45, 45, 52), dtype=np.uint8)
+        diam2 = np.array([[120, 74], [126, 80], [120, 86], [114, 80]], dtype=np.int32)
+        cv2.fillPoly(mm_up, [diam2], (255, 210, 40))
+        mm_up[69:72, 118:123] = (248, 248, 248)  # 15 white pixels above center
+        im_up = self._wrap_minimap_into_1080p(mm_up)
+        m2 = pas.detect_minimap_quest_marker(im_up)
+        self.assertIsNotNone(m2)
+        self.assertFalse(m2["is_rim_clamped"])
+        self.assertFalse(m2["has_portal_badge"])
+        self.assertEqual(m2["elevation"], "up")
+
+    def test_detect_minimap_portal_icons_rejects_wall_and_finds_badge(self):
+        mm = np.full((200, 200, 3), (50, 50, 56), dtype=np.uint8)
+        walk = np.zeros((200, 200), dtype=bool)
+        walk[80:160, 70:130] = True
+        # Standalone white `→|` near walkable bottom
+        mm[140:142, 92:99] = (250, 250, 250)
+        mm[137:145, 101:103] = (250, 250, 250)
+        # Straight thin wall border line (must be rejected)
+        mm[90:92, 60:140] = (250, 250, 250)
+        icons = pas.detect_minimap_portal_icons(self._wrap_minimap_into_1080p(mm), walk)
+        self.assertEqual(len(icons), 1)
+        self.assertLess(abs(icons[0]["xy"][0] - 97), 6)
+        self.assertLess(abs(icons[0]["xy"][1] - 141), 6)
+
+    def test_u_wall_frontier_avoids_ne_blind_fallback(self):
+        walk = np.zeros((200, 200), dtype=bool)
+        yy, xx = np.mgrid[:200, :200]
+        walk |= np.hypot(xx - 100, yy - 100) <= 12
+        # Short dead-end stub NE (~30 deg)
+        stub = np.zeros((200, 200), dtype=np.uint8)
+        cv2.fillPoly(stub, [np.array([[98, 98], [104, 92], [112, 86], [106, 98]], dtype=np.int32)], 255)
+        walk |= stub > 0
+        # Long wide corridor NW (~315 deg)
+        corr = np.zeros((200, 200), dtype=np.uint8)
+        cv2.fillPoly(corr, [np.array([[90, 100], [102, 90], [60, 42], [44, 58]], dtype=np.int32)], 255)
+        walk |= corr > 0
+        dist_map = cv2.distanceTransform(walk.astype(np.uint8), cv2.DIST_L2, 5)
+        fr = pas.pick_frontier_heading(walk, dist_map, (100, 100), (140, 35))
+        self.assertIsNotNone(fr)
+        # Must NOT go NE (~30 deg); must take NW corridor (~285..345 deg)
+        self.assertGreaterEqual(fr["heading_deg"], 285.0)
+        self.assertLessEqual(fr["heading_deg"], 350.0)
+
+    def test_dynamic_obstacle_disk_steers_around_blocked_direction(self):
+        walk = np.zeros((200, 200), dtype=bool)
+        walk[50:120, 70:130] = True  # Open 2D room north of player
+        dist_map = cv2.distanceTransform(walk.astype(np.uint8), cv2.DIST_L2, 5)
+        mem = pas.NavMemory()
+        mem.inject_obstacle(0.0, dist_px=10.0, radius=8.0, ttl=14)
+        mem.record_blocked_heading(0.0, ttl=12, reason="stall_early")
+        fr = pas.pick_frontier_heading(walk, dist_map, (100, 100), (100, 52), nav_mem=mem)
+        self.assertIsNotNone(fr)
+        diff_from_blocked = abs(pas.nav_pc_bridge._angle_diff_deg(0.0, fr["heading_deg"]))
+        self.assertGreater(diff_from_blocked, 20.0)
+
+        # Translating after player moves north shifts obstacle south
+        before_y = mem.local_obstacles[0][1]
+        mem.translate(0.0, -5.0)
+        self.assertAlmostEqual(mem.local_obstacles[0][1], before_y + 5.0, places=2)
+
+    def test_run_loop_sprint_blocks_hard_f_prompt_mid_sprint(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        fake.capture_pil_image.return_value = Image.new("RGB", (1920, 1080), color=(40, 50, 60))
+        world_info = {
+            "state": "world",
+            "size": [1920, 1080],
+            "heading_deg": 0.0,
+            "heading_iou": 0.9,
+            "camera_deg": 0.0,
+            "camera_snr": 8.0,
+            "has_f": False,
+            "f_ratio": 0.0,
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            args = pas.build_parser().parse_args([
+                "--max-steps", "3",
+                "--interval-s", "0",
+                "--no-focus",
+                "--no-initial-map-goto",
+                "--stop-file", str(stop_file),
+            ])
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=world_info),
+                mock.patch.object(pas, "detect_minimap_quest_marker", return_value=None),
+                mock.patch.object(pas.obs_mod, "detect_f_prompt", return_value=(True, 0.9)),
+                mock.patch.object(pas.obs_mod, "ocr_f_prompt_text", return_value="跃迁"),
+                mock.patch.object(pas.ui_coords, "is_blocked_text", return_value=(True, "跃迁")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(args, client=fake)
+            data = json.loads(stop_file.read_text(encoding="utf-8"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["reason"], "blocked-f-prompt:跃迁")
+
+    def test_legacy_blind_sprint_flag_restores_key_hold(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        fake.capture_pil_image.return_value = Image.new("RGB", (1920, 1080), color=(40, 50, 60))
+        world_info = {
+            "state": "world",
+            "size": [1920, 1080],
+            "heading_deg": 0.0,
+            "heading_iou": 0.9,
+            "camera_deg": 0.0,
+            "camera_snr": 8.0,
+            "has_f": False,
+            "f_ratio": 0.0,
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            args = pas.build_parser().parse_args([
+                "--max-steps", "2",
+                "--interval-s", "0",
+                "--no-focus",
+                "--no-initial-map-goto",
+                "--legacy-blind-sprint",
+                "--stop-file", str(pathlib.Path(td) / "last_stop.json"),
+            ])
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=world_info),
+                mock.patch.object(pas, "detect_minimap_quest_marker", return_value=None),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(args, client=fake)
+        self.assertEqual(rc, 0)
+        self.assertEqual([c.args[0] for c in fake.key_hold.call_args_list], ["v", "w+shift"])
+        fake.send_action.assert_not_called()
+
+    def test_anchor_cooldown_triggers_escape_instead_of_repeat_teleport(self):
+        mem = pas.NavMemory(anchor_cooldown_steps=20)
+        self.assertFalse(mem.is_in_anchor_cooldown(10))
+        mem.record_teleport(12, ok=True)
+        self.assertTrue(mem.is_in_anchor_cooldown(26))
+        self.assertFalse(mem.is_in_anchor_cooldown(32))
 
 
 if __name__ == "__main__":

@@ -146,38 +146,126 @@ def _move_loop(
     stop_on_f: bool = False,
     f_targets: list[str] | None = None,
     f_excludes: list[str] | None = None,
+    stop_on_stall: bool = False,
+    stall_check_interval_ms: int = 250,
+    stall_min_px: float = 1.5,
+    stall_patience: int = 2,
+    f_check_fn: Any | None = None,
+    motion_fn: Any | None = None,
+    is_blocked_f_fn: Any | None = None,
+    anchor_im: Any | None = None,
+    call_neutral: bool = True,
 ) -> dict[str, Any]:
+    """Send batched movement actions with optional early-brake on `[F]` or stall.
+
+    When `stop_on_stall=True`, `motion_fn(prev_im, cur_im)` is expected to return
+    either `moved_px` (float), `(moved_px, response)`, or `None` when unreadable.
+    Crucially, `None` does NOT count toward stall (preserving pc-freeze-guard
+    semantics where unreadable frames are handled separately from 0px terrain).
+    When `is_blocked_f_fn(text)` returns `(True, keyword)`, the loop halts
+    immediately with `stopped="F_BLOCKED"` before any further action.
+    """
     keys = pcb.parse_combo(combo)
     t0 = time.monotonic()
-    deadline = t0 + max(0, int(max_ms)) / 1000.0
+    clamped_ms = max(0, int(max_ms))
+    deadline = t0 + clamped_ms / 1000.0
+    # Bound iterations by batch duration (~150ms per 6-slot batch) so mocked/fast
+    # clients never spin millions of times before monotonic() advances.
+    max_batches = max(1, (clamped_ms + 149) // 150) if clamped_ms > 0 else 0
+    check_every_batches = max(1, (max(0, int(stall_check_interval_ms)) + 149) // 150) if stall_check_interval_ms > 0 else 1
+    need_capture = bool(stop_on_f or (stop_on_stall and motion_fn is not None))
     stopped = "TIME_UP"
-    f_text = None
+    f_text: str | None = None
+    blocked_keyword: str | None = None
+    last_frame: Any | None = anchor_im
+    stall_anchor_im: Any | None = anchor_im
+    last_check_at = t0
+    last_check_batch = 0
+    low_motion_count = 0
+    mm_unreadable_checks = 0
+    total_moved_px = 0.0
+    saw_valid_motion = False
     batches = 0
     try:
-        while time.monotonic() < deadline:
+        while batches < max_batches and time.monotonic() < deadline:
             client.send_action(pcb.make_action([list(keys) for _ in range(pcb.BATCH_SLOTS)]))
             batches += 1
+            if not need_capture:
+                continue
+            im = client.capture_pil_image()
+            last_frame = im
+
             if stop_on_f:
-                im = client.capture_pil_image()
-                has_f, _ = obs_mod.detect_f_prompt(im)
+                if callable(f_check_fn):
+                    f_res = f_check_fn(im)
+                    if isinstance(f_res, (tuple, list)):
+                        has_f = bool(f_res[0])
+                        txt = str(f_res[1] or "") if len(f_res) > 1 else ""
+                    else:
+                        has_f = bool(f_res)
+                        txt = ""
+                else:
+                    has_f, _ = obs_mod.detect_f_prompt(im)
+                    txt = (obs_mod.ocr_f_prompt_text(im) or "") if (has_f and hasattr(obs_mod, "ocr_f_prompt_text")) else ""
                 if has_f:
-                    txt = (obs_mod.ocr_f_prompt_text(im) or "") if hasattr(obs_mod, "ocr_f_prompt_text") else ""
+                    if callable(is_blocked_f_fn):
+                        blocked, kw = is_blocked_f_fn(txt)
+                        if blocked:
+                            stopped = "F_BLOCKED"
+                            f_text = txt
+                            blocked_keyword = str(kw) if kw is not None else ""
+                            break
                     ok, _ = _match_text_filter(txt, f_targets or ["*"], f_excludes or [])
                     if ok:
                         stopped = "F_PROMPT"
                         f_text = txt
                         break
+
+            if stop_on_stall and callable(motion_fn):
+                if stall_anchor_im is None:
+                    stall_anchor_im = im
+                    last_check_at = time.monotonic()
+                    last_check_batch = batches
+                else:
+                    now = time.monotonic()
+                    due_time = (now - last_check_at) * 1000.0 >= max(0, int(stall_check_interval_ms))
+                    due_batch = (batches - last_check_batch) >= check_every_batches
+                    if due_time or due_batch:
+                        last_check_at = now
+                        last_check_batch = batches
+                        mm = motion_fn(stall_anchor_im, im)
+                        if mm is None:
+                            # Unreadable minimap != wall hit (preserve capture-freeze semantics).
+                            mm_unreadable_checks += 1
+                        else:
+                            moved_px = float(mm[0] if isinstance(mm, (tuple, list)) else mm)
+                            saw_valid_motion = True
+                            if moved_px < float(stall_min_px):
+                                low_motion_count += 1
+                                if low_motion_count >= max(1, int(stall_patience)):
+                                    stopped = "STALL_EARLY"
+                                    break
+                            else:
+                                low_motion_count = 0
+                                total_moved_px += moved_px
+                                stall_anchor_im = im
     finally:
-        try:
-            client.neutral()
-        except Exception:
-            pass
+        if call_neutral:
+            try:
+                client.neutral()
+            except Exception:
+                pass
     return {
         "combo": combo,
         "batches": batches,
         "elapsed_ms": int((time.monotonic() - t0) * 1000),
         "stopped": stopped,
         "f_text": f_text,
+        "blocked_keyword": blocked_keyword,
+        "last_frame": last_frame,
+        "moved_px": round(total_moved_px, 2) if saw_valid_motion else None,
+        "low_motion_count": low_motion_count,
+        "mm_unreadable_checks": mm_unreadable_checks,
     }
 
 
