@@ -1,8 +1,10 @@
 """Offline unit tests for scripts/tools/pc_auto_story.py."""
 from __future__ import annotations
 
+import json
 import pathlib
 import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -19,6 +21,22 @@ for _p in (str(SCRIPTS_DIR), str(TOOLS_DIR)):
 
 import pc_auto_story as pas  # noqa: E402
 import ui_coords  # noqa: E402
+
+EXPECTED_STOP_KEYS = {
+    "timestamp",
+    "reason",
+    "ok",
+    "last_state",
+    "last_action",
+    "steps_run",
+    "skip_clicks",
+    "recoveries",
+    "stall_streak",
+    "ui_stuck",
+    "last_frame_path",
+    "quest_title",
+    "audit_log_hint",
+}
 
 
 class TestPCAutoStoryScalingAndDetection(unittest.TestCase):
@@ -39,19 +57,24 @@ class TestPCAutoStoryScalingAndDetection(unittest.TestCase):
         fake.status.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
         fake.capture_pil_image.return_value = Image.new("RGB", (1920, 1080), color=(40, 40, 50))
         args = types.SimpleNamespace(max_steps=2, max_minutes=1.0, interval_s=0.0, no_skip=False, dry_run=True)
-        with mock.patch("sys.stdout"):
-            rc = pas.run_loop(args, client=fake)
-        self.assertEqual(rc, 0)
-        self.assertEqual(fake.capture_pil_image.call_count, 2)
-        fake.click_at.assert_not_called()
-        fake.key_hold.assert_not_called()
+        with tempfile.TemporaryDirectory() as td:
+            default_stop = pathlib.Path(td) / "default" / "last_stop.json"
+            with mock.patch.object(pas, "DEFAULT_STOP_FILE", default_stop), mock.patch("sys.stdout"):
+                rc = pas.run_loop(args, client=fake)
+            self.assertEqual(rc, 0)
+            self.assertEqual(fake.capture_pil_image.call_count, 2)
+            fake.click_at.assert_not_called()
+            fake.key_hold.assert_not_called()
+            fake.neutral.assert_not_called()
+            self.assertFalse(default_stop.exists())
 
-        # Non-16:9 rejected cleanly
-        fake2 = mock.MagicMock()
-        fake2.status.return_value = {"target": {"pid": 1234}, "details": {"width": 1024, "height": 768}}
-        with mock.patch("sys.stdout"):
-            rc2 = pas.run_loop(args, client=fake2)
-        self.assertEqual(rc2, 2)
+            # Non-16:9 rejected cleanly without polluting default stop file on dry-run
+            fake2 = mock.MagicMock()
+            fake2.status.return_value = {"target": {"pid": 1234}, "details": {"width": 1024, "height": 768}}
+            with mock.patch.object(pas, "DEFAULT_STOP_FILE", default_stop), mock.patch("sys.stdout"):
+                rc2 = pas.run_loop(args, client=fake2)
+            self.assertEqual(rc2, 2)
+            self.assertFalse(default_stop.exists())
 
     def test_combat_toggle_debounced(self):
         fake = mock.MagicMock()
@@ -62,17 +85,238 @@ class TestPCAutoStoryScalingAndDetection(unittest.TestCase):
             "size": [1920, 1080],
             "combat": {"in_combat": True, "auto_battle": False, "speed_2x": True},
         }
-        args = types.SimpleNamespace(max_steps=4, max_minutes=1.0, interval_s=0.0, no_skip=False, dry_run=False)
-        with (
-            mock.patch.object(pas, "classify_pc_state", return_value=combat_info),
-            mock.patch.object(pas.time, "sleep"),
-            mock.patch.object(pas.time, "monotonic", side_effect=[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]),
-            mock.patch("sys.stdout"),
-        ):
-            rc = pas.run_loop(args, client=fake)
-        self.assertEqual(rc, 0)
-        # Only clicked once despite 4 consecutive combat frames with auto_battle=False
-        self.assertEqual(fake.click_at.call_count, 1)
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            args = types.SimpleNamespace(
+                max_steps=4,
+                max_minutes=1.0,
+                interval_s=0.0,
+                no_skip=False,
+                dry_run=False,
+                stop_file=str(stop_file),
+            )
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=combat_info),
+                mock.patch.object(pas.time, "sleep"),
+                mock.patch.object(pas.time, "monotonic", side_effect=[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(args, client=fake)
+            self.assertEqual(rc, 0)
+            # Only clicked once despite 4 consecutive combat frames with auto_battle=False
+            self.assertEqual(fake.click_at.call_count, 1)
+            self.assertTrue(stop_file.exists())
+
+
+class TestPCAutoStoryStopHandoff(unittest.TestCase):
+    def _make_client(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        fake.status.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        fake.capture_pil_image.return_value = Image.new("RGB", (1920, 1080), color=(30, 50, 70))
+        return fake
+
+    def _assert_handoff(self, stop_file: pathlib.Path, *, expect_ok: bool, reason_prefix: str, expect_frame: bool = True):
+        self.assertTrue(stop_file.exists(), f"missing stop file: {stop_file}")
+        data = json.loads(stop_file.read_text(encoding="utf-8"))
+        self.assertEqual(set(data.keys()), EXPECTED_STOP_KEYS)
+        self.assertEqual(data["ok"], expect_ok)
+        self.assertTrue(data["reason"].startswith(reason_prefix), f"unexpected reason: {data['reason']}")
+        self.assertTrue(data["timestamp"])
+        self.assertTrue(data["audit_log_hint"])
+        if expect_frame:
+            frame_path = stop_file.parent / "last_stop.jpg"
+            self.assertEqual(data["last_frame_path"], str(frame_path))
+            self.assertTrue(frame_path.exists())
+            with Image.open(frame_path) as saved:
+                self.assertEqual(saved.size, (1920, 1080))
+        else:
+            self.assertIsNone(data["last_frame_path"])
+        return data
+
+    def test_blocked_f_prompt_stops_and_sends_only_neutral(self):
+        fake = self._make_client()
+        world_f_info = {
+            "state": "world",
+            "size": [1920, 1080],
+            "heading_deg": 0.0,
+            "heading_iou": 0.9,
+            "camera_deg": 0.0,
+            "camera_snr": 8.0,
+            "has_f": True,
+            "f_ratio": 0.9,
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "sub" / "last_stop.json"
+            args = types.SimpleNamespace(
+                max_steps=5, max_minutes=1.0, interval_s=0.0, no_skip=False, dry_run=False, stop_file=str(stop_file)
+            )
+            fake_ocr = mock.MagicMock(return_value=([([[0, 20], [100, 20]], "旧目标", 0.9), ([[0, 4], [100, 4]], "悬锋城主线", 0.95)], 0.01))
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=world_f_info),
+                mock.patch.object(pas.obs_mod, "ocr_f_prompt_text", return_value="领取全部奖励"),
+                mock.patch.object(pas.obs_mod, "_get_ocr", return_value=fake_ocr) as get_ocr_mock,
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(args, client=fake)
+            self.assertEqual(rc, 0)
+            data = self._assert_handoff(stop_file, expect_ok=False, reason_prefix="blocked-f-prompt:")
+            self.assertEqual(data["last_state"], "world")
+            self.assertIsNone(data["last_action"])
+            self.assertEqual(data["steps_run"], 1)
+            self.assertEqual(data["quest_title"], "悬锋城主线")
+            self.assertEqual(get_ocr_mock.call_count, 1)
+            fake.key_hold.assert_not_called()
+            fake.click_at.assert_not_called()
+            fake.neutral.assert_called_once()
+
+    def test_stall_limit_writes_handoff_and_stops_cleanly(self):
+        fake = self._make_client()
+        world_info = {
+            "state": "world",
+            "size": [1920, 1080],
+            "heading_deg": 0.0,
+            "heading_iou": 0.9,
+            "camera_deg": 0.0,
+            "camera_snr": 8.0,
+            "has_f": False,
+            "f_ratio": 0.0,
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            args = types.SimpleNamespace(
+                max_steps=40, max_minutes=1.0, interval_s=0.0, no_skip=False, dry_run=False, stop_file=str(stop_file)
+            )
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=world_info),
+                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                mock.patch.object(pas.tp, "teleport_via_quest_goto", return_value={"ok": True}) as tp_mock,
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=RuntimeError("ocr boom")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(args, client=fake)
+            self.assertEqual(rc, 0)
+            data = self._assert_handoff(stop_file, expect_ok=False, reason_prefix="stall-limit")
+            self.assertEqual(data["recoveries"], pas.MAX_RECOVERIES)
+            self.assertEqual(tp_mock.call_count, pas.MAX_RECOVERIES)
+            self.assertIsNone(data["quest_title"])
+            self.assertEqual(data["stall_streak"], pas.MAX_STALL_STREAK)
+            # On the step that hit stall-limit, no extra sprint/turn was issued after MAX_RECOVERIES.
+            self.assertEqual(fake.click_at.call_count, 0)
+            self.assertEqual(fake.key_hold.call_count, data["steps_run"] - pas.MAX_RECOVERIES - 1)
+            fake.neutral.assert_called_once()
+
+    def test_ui_stuck_limit_writes_handoff_and_no_extra_keys(self):
+        fake = self._make_client()
+        ui_info = {
+            "state": "ui_or_dialogue",
+            "size": [1920, 1080],
+            "heading_deg": -1.0,
+            "heading_iou": 0.0,
+            "camera_deg": -1.0,
+            "camera_snr": 0.0,
+            "has_f": False,
+            "f_ratio": 0.0,
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            args = types.SimpleNamespace(
+                max_steps=20, max_minutes=1.0, interval_s=0.0, no_skip=False, dry_run=False, stop_file=str(stop_file)
+            )
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=ui_info),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("missing")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(args, client=fake)
+            self.assertEqual(rc, 0)
+            data = self._assert_handoff(stop_file, expect_ok=False, reason_prefix="ui-stuck-limit")
+            self.assertEqual(data["ui_stuck"], pas.MAX_UI_STUCK)
+            self.assertEqual(data["last_state"], "ui_or_dialogue")
+            self.assertEqual(data["last_action"], "press_esc_unstick")
+            # Frame 0 delta=999 (press f), frames 1..7 ui_stuck=1..7 (press f/esc), frame 8 ui_stuck=8 -> break with no key
+            self.assertEqual(fake.key_hold.call_count, pas.MAX_UI_STUCK)
+            fake.click_at.assert_not_called()
+            fake.neutral.assert_called_once()
+
+    def test_max_steps_writes_ok_true_handoff(self):
+        fake = self._make_client()
+        ui_info = {
+            "state": "ui_or_dialogue",
+            "size": [1920, 1080],
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            args = types.SimpleNamespace(
+                max_steps=2, max_minutes=1.0, interval_s=0.0, no_skip=False, dry_run=False, stop_file=str(stop_file)
+            )
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=ui_info),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("missing")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(args, client=fake)
+            self.assertEqual(rc, 0)
+            data = self._assert_handoff(stop_file, expect_ok=True, reason_prefix="max-steps")
+            self.assertEqual(data["steps_run"], 2)
+            fake.neutral.assert_called_once()
+
+    def test_exception_writes_handoff_and_sends_only_neutral(self):
+        fake = self._make_client()
+        frame = Image.new("RGB", (1920, 1080), color=(20, 20, 20))
+        fake.capture_pil_image.side_effect = [frame, RuntimeError("bridge dropped")]
+        ui_info = {
+            "state": "ui_or_dialogue",
+            "size": [1920, 1080],
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            args = types.SimpleNamespace(
+                max_steps=5, max_minutes=1.0, interval_s=0.0, no_skip=False, dry_run=False, stop_file=str(stop_file)
+            )
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=ui_info),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("missing")),
+                mock.patch("sys.stdout"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "bridge dropped"):
+                    pas.run_loop(args, client=fake)
+            data = self._assert_handoff(stop_file, expect_ok=False, reason_prefix="exception:RuntimeError:")
+            self.assertEqual(data["steps_run"], 1)
+            self.assertEqual(fake.key_hold.call_count, 1)
+            fake.click_at.assert_not_called()
+            fake.neutral.assert_called_once()
+
+    def test_dry_run_with_explicit_stop_file_and_cli_flag(self):
+        fake = self._make_client()
+        with tempfile.TemporaryDirectory() as td:
+            explicit = pathlib.Path(td) / "dry.json"
+            parsed = pas.build_parser().parse_args(["--dry-run", "--max-steps", "1", "--interval-s", "0", "--stop-file", str(explicit)])
+            with (
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("missing")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(parsed, client=fake)
+            self.assertEqual(rc, 0)
+            data = self._assert_handoff(explicit, expect_ok=True, reason_prefix="max-steps")
+            self.assertEqual(data["last_action"], "dry-run")
+            fake.neutral.assert_not_called()
 
 
 if __name__ == "__main__":

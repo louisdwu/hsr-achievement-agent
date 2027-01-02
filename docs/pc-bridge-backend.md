@@ -56,6 +56,7 @@ python3 scripts/tools/teleport.py --backend pc_bridge --anchor "奥帝购物中�
 4. 关闭窗口或 `Ctrl+C` 时发送 `neutral` 释放按键，绝不强杀 `StarRail.exe`。
 
 > **分辨率说明**：`hsr-agent` 原生参考空间为 **`2560×1440`（16:9）**，`ui_coords.py` / `observe.py` / `teleport.py` / `pc_auto_story.py` 会按抓图实际尺寸自动等比缩放到任意 16:9 分辨率（包括子桌面低配 `1920×1080`）。原有的 `scripts/tools/auto_story.py` 仅适配 Android 手柄 `1280×720`，PC 子桌面请使用 `pc_auto_story.py` 或一键启动器。
+> **监工分工规范**：`pc_auto_story.py` 常驻主跑、`Lumine2-9070GRE` 按需脱困与在线监工交接契约（`last_stop.json`）见 [story-supervisor-spec.md](story-supervisor-spec.md)。
 
 ## 5. 协议与安全边界
 

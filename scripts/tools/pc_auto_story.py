@@ -19,11 +19,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
+import io
 import json
 import math
 import os
 import pathlib
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -33,6 +36,14 @@ from PIL import Image
 
 TOOLS_DIR = pathlib.Path(__file__).resolve().parent
 SCRIPTS_DIR = TOOLS_DIR.parent
+ROOT_DIR = SCRIPTS_DIR.parent
+DEFAULT_STOP_FILE = ROOT_DIR / "cache" / "pc_bridge" / "last_stop.json"
+AUDIT_LOG_HINT = (
+    "Lumine2-9070GRE/standalone/windows-rocm-dev5/audit_log.py "
+    "(results/logs/audit/activity.jsonl) / pc_bridge note RPC"
+)
+# Top-left quest tracker sits right below the minimap in 16:9 PC UI.
+QUEST_TITLE_ROI_NORM = (0.015, 0.24, 0.24, 0.40)
 for _p in (str(SCRIPTS_DIR), str(TOOLS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
@@ -226,27 +237,132 @@ def _emit(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, ensure_ascii=False), flush=True)
 
 
+def _atomic_write_bytes(path: pathlib.Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def ocr_quest_title(im: Image.Image | None) -> str | None:
+    """Best-effort single-shot OCR on the top-left quest tracker (exit-only)."""
+    if im is None:
+        return None
+    try:
+        ocr = obs_mod._get_ocr()
+        w, h = im.size
+        x1 = max(0, int(round(w * QUEST_TITLE_ROI_NORM[0])))
+        y1 = max(0, int(round(h * QUEST_TITLE_ROI_NORM[1])))
+        x2 = min(w, int(round(w * QUEST_TITLE_ROI_NORM[2])))
+        y2 = min(h, int(round(h * QUEST_TITLE_ROI_NORM[3])))
+        if x2 <= x1 or y2 <= y1:
+            return None
+        crop = im.crop((x1, y1, x2, y2))
+        res, _ = ocr(np.array(crop))
+        if not res:
+            return None
+        candidates: list[tuple[float, str]] = []
+        for item in res:
+            if not item or len(item) < 3:
+                continue
+            box, raw_txt, score = item[0], str(item[1]).strip(), float(item[2])
+            if not raw_txt or score < 0.5:
+                continue
+            try:
+                top_y = float(min(pt[1] for pt in box))
+            except Exception:
+                top_y = 0.0
+            candidates.append((top_y, raw_txt))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda pair: pair[0])
+        return candidates[0][1]
+    except Exception:
+        return None
+
+
+def _resolve_stop_file(args) -> pathlib.Path | None:
+    explicit = getattr(args, "stop_file", None)
+    if explicit:
+        return pathlib.Path(explicit)
+    if getattr(args, "dry_run", False):
+        return None
+    return DEFAULT_STOP_FILE
+
+
+def write_stop_handoff(
+    stop_file: pathlib.Path,
+    *,
+    reason: str,
+    last_state: str | None,
+    last_action: str | None,
+    steps_run: int,
+    skip_clicks: int,
+    recoveries: int,
+    stall_streak: int,
+    ui_stuck: int,
+    last_frame: Image.Image | None,
+) -> dict[str, Any]:
+    """Atomically write `last_stop.jpg` (best-effort) and `last_stop.json`."""
+    stop_file = pathlib.Path(stop_file)
+    stop_file.parent.mkdir(parents=True, exist_ok=True)
+
+    last_frame_path: str | None = None
+    if last_frame is not None:
+        frame_path = stop_file.parent / "last_stop.jpg"
+        try:
+            buf = io.BytesIO()
+            last_frame.convert("RGB").save(buf, format="JPEG", quality=90)
+            _atomic_write_bytes(frame_path, buf.getvalue())
+            last_frame_path = str(frame_path)
+        except Exception:
+            last_frame_path = None
+
+    quest_title = ocr_quest_title(last_frame)
+    ok = reason in ("max-steps", "max-minutes")
+    payload: dict[str, Any] = {
+        "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "reason": reason,
+        "ok": ok,
+        "last_state": last_state,
+        "last_action": last_action,
+        "steps_run": int(steps_run),
+        "skip_clicks": int(skip_clicks),
+        "recoveries": int(recoveries),
+        "stall_streak": int(stall_streak),
+        "ui_stuck": int(ui_stuck),
+        "last_frame_path": last_frame_path,
+        "quest_title": quest_title,
+        "audit_log_hint": AUDIT_LOG_HINT,
+    }
+    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _atomic_write_bytes(stop_file, raw)
+    return payload
+
+
 def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
     cli = client or pcb.PCBridgeClient(caller="hsr-agent/pc_auto_story")
     px_per_deg = nav_pc_bridge.load_px_per_deg()
     deadline = time.monotonic() + max(0.1, float(args.max_minutes)) * 60.0
-
-    st = cli.status() if args.dry_run else cli.ensure_can_control()
-    details = st.get("details") or {}
-    target = st.get("target") or {}
-    w = int(details["width"] if "width" in details else target["width"])
-    h = int(details["height"] if "height" in details else target["height"])
-    ok_ar, ratio = ui_coords.check_aspect_16_9(w, h)
-    cli.note(
-        "pc_auto_story start",
-        reason=f"res={w}x{h} ar={ratio:.3f} ok_16_9={ok_ar} dry_run={args.dry_run}",
-    )
-    _emit({"kind": "start", "backend": "pc_bridge", "resolution": [w, h], "aspect_16_9": ok_ar, "ratio": round(ratio, 3), "dry_run": args.dry_run})
-    if not ok_ar:
-        _emit({"kind": "stop", "reason": f"unsupported aspect ratio {w}x{h} ({ratio:.3f}); expected 16:9"})
-        return 2
+    stop_file = _resolve_stop_file(args)
 
     prev_im: Image.Image | None = None
+    last_state: str | None = None
+    last_action: str | None = None
+    steps_run = 0
     stall_streak = 0
     ui_stuck = 0
     skip_clicks = 0
@@ -254,21 +370,45 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
     last_auto_click_at = -1e9
     last_speed_click_at = -1e9
     stop_reason = "max-steps"
+    started = False
 
     try:
+        st = cli.status() if args.dry_run else cli.ensure_can_control()
+        details = st.get("details") or {}
+        target = st.get("target") or {}
+        w = int(details["width"] if "width" in details else target["width"])
+        h = int(details["height"] if "height" in details else target["height"])
+        ok_ar, ratio = ui_coords.check_aspect_16_9(w, h)
+        started = True
+        try:
+            cli.note(
+                "pc_auto_story start",
+                reason=f"res={w}x{h} ar={ratio:.3f} ok_16_9={ok_ar} dry_run={args.dry_run}",
+            )
+        except Exception:
+            pass
+        _emit({"kind": "start", "backend": "pc_bridge", "resolution": [w, h], "aspect_16_9": ok_ar, "ratio": round(ratio, 3), "dry_run": args.dry_run})
+        if not ok_ar:
+            stop_reason = f"unsupported aspect ratio {w}x{h} ({ratio:.3f}); expected 16:9"
+            _emit({"kind": "stop", "reason": stop_reason})
+            return 2
+
         for step in range(int(args.max_steps)):
             if time.monotonic() >= deadline:
                 stop_reason = "max-minutes"
                 break
 
             im = cli.capture_pil_image()
+            steps_run += 1
             info = classify_pc_state(im)
             delta = _frame_delta(prev_im, im)
             prev_im = im
             state = info["state"]
+            last_state = state
             action_taken = "noop"
 
             if args.dry_run:
+                last_action = "dry-run"
                 _emit({"kind": "step", "step": step, "state": state, "delta": round(delta, 2), "action": "dry-run", "info": info})
                 continue
 
@@ -282,6 +422,7 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                 ui_stuck = 0
                 stall_streak = 0
                 action_taken = f"click_confirm({cx},{cy})"
+                last_action = action_taken
                 cli.note(action_taken, state=state, reason="dialogue skip confirm popup")
 
             elif state == "dialogue_skip" and not args.no_skip:
@@ -294,6 +435,7 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                 ui_stuck = 0
                 stall_streak = 0
                 action_taken = f"click_skip({cx},{cy})"
+                last_action = action_taken
                 cli.note(action_taken, state=state, reason=f"score={info['skip']['score']}")
 
             elif state == "combat":
@@ -315,6 +457,7 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                 else:
                     time.sleep(2.0)
                     action_taken = "wait_combat"
+                last_action = action_taken
                 cli.note(action_taken, state=state)
 
             elif state == "world":
@@ -330,6 +473,7 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                         break
                     cli.key_hold("f", hold_ms=100, post_ms=600)
                     action_taken = f"press_f({f_txt[:20]})"
+                    last_action = action_taken
                     stall_streak = 0
                     cli.note(action_taken, state=state, reason="interact prompt detected")
                 else:
@@ -352,6 +496,7 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                             cli.key_hold("s", hold_ms=800, post_ms=150)
                             nav_pc_bridge._turn_deg(cli, 110.0, px_per_deg)
                             action_taken = f"unstuck_back_turn({rec.get('reason')})"
+                        last_action = action_taken
                         cli.note(action_taken, state=state)
                     else:
                         target = detect_minimap_gold_target(im)
@@ -377,6 +522,7 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                                     nav_pc_bridge._turn_deg(cli, step_turn, px_per_deg)
                         cli.key_hold("w+shift", hold_ms=800, post_ms=150)
                         action_taken = f"nav_sprint({plan_note})"
+                        last_action = action_taken
                         cli.note(action_taken, state=state, reason=f"delta={delta:.2f} stall={stall_streak}")
 
             else:
@@ -394,6 +540,7 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                 else:
                     cli.key_hold("f", hold_ms=100, post_ms=450)
                     action_taken = "press_f_advance"
+                last_action = action_taken
                 cli.note(action_taken, state=state, reason=f"delta={delta:.2f} ui_stuck={ui_stuck}")
 
             _emit({
@@ -408,13 +555,39 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
             })
             if args.interval_s > 0:
                 time.sleep(float(args.interval_s))
+    except KeyboardInterrupt:
+        stop_reason = "interrupted:KeyboardInterrupt"
+        raise
+    except Exception as exc:
+        stop_reason = f"exception:{type(exc).__name__}:{str(exc)[:200]}"
+        raise
     finally:
         if not args.dry_run:
             try:
                 cli.neutral()
             except Exception:
                 pass
-        cli.note("pc_auto_story stop", reason=stop_reason)
+        if stop_file is not None:
+            try:
+                write_stop_handoff(
+                    stop_file,
+                    reason=stop_reason,
+                    last_state=last_state,
+                    last_action=last_action,
+                    steps_run=steps_run,
+                    skip_clicks=skip_clicks,
+                    recoveries=recoveries,
+                    stall_streak=stall_streak,
+                    ui_stuck=ui_stuck,
+                    last_frame=prev_im,
+                )
+            except Exception:
+                pass
+        if started:
+            try:
+                cli.note("pc_auto_story stop", reason=stop_reason)
+            except Exception:
+                pass
 
     _emit({"kind": "stop", "reason": stop_reason, "skip_clicks": skip_clicks, "recoveries": recoveries})
     return 0
@@ -429,6 +602,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--interval-s", type=float, default=0.1)
     ap.add_argument("--no-skip", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument(
+        "--stop-file",
+        default=None,
+        help="Override structured stop handoff JSON path (default: cache/pc_bridge/last_stop.json; skipped on --dry-run unless explicitly set)",
+    )
     return ap
 
 
