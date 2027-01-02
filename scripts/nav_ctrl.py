@@ -54,7 +54,7 @@ if SCRIPT_DIR not in sys.path:
 import config_loader
 import ui_coords
 
-if config_loader.get_backend() == "android_scrcpy" or sys.platform != "win32":
+if config_loader.get_backend() in ("android_scrcpy", "pc_bridge") or sys.platform != "win32":
     user32 = None
     kernel32 = None
     FastScreenGrabber = None
@@ -1028,6 +1028,10 @@ def main():
         from backends import nav_android
 
         sys.exit(nav_android.dispatch(args))
+    if config_loader.get_backend() == "pc_bridge":
+        from backends import nav_pc_bridge
+
+        sys.exit(nav_pc_bridge.dispatch(args))
 
     px_per_deg, turn_step_px = load_calibration()
     default_move_key = "w" if args.no_sprint else "w+shift"

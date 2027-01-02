@@ -319,13 +319,58 @@ class AndroidTeleportBackend(TeleportBackend):
             pass
 
 
-def make_backend(name: str = "win32", and_b=None) -> TeleportBackend:
+class PCBridgeTeleportBackend(TeleportBackend):
+    """Lumine2-9070GRE `pc_bridge` backend: child-session WGC capture + Win32 RPC input."""
+
+    name = "pc_bridge"
+
+    def __init__(self, pc_client=None):
+        if pc_client is None:
+            from backends import pc_bridge as pcb  # type: ignore[no-redef]
+
+            pc_client = pcb.get_client()
+        self.client = pc_client
+
+    def screen_size(self) -> tuple[int, int]:
+        return self.client.screen_size()
+
+    def grab_pil(self) -> Image.Image:
+        return self.client.capture_pil_image()
+
+    def click(self, x: int, y: int, post_ms: int = 400) -> None:
+        self.client.click_at(int(x), int(y), post_ms=post_ms)
+
+    def drag(self, x1: int, y1: int, x2: int, y2: int, dur_ms: int = 320, post_ms: int = 300) -> None:
+        self.client.drag(int(x1), int(y1), int(x2), int(y2), dur_ms=dur_ms, post_ms=post_ms)
+
+    def key(self, combo: str, hold_ms: int = 80, post_ms: int = 350) -> None:
+        self.client.key_hold(combo, hold_ms=hold_ms, post_ms=post_ms)
+
+    def scroll_at(self, x: int, y: int, delta: int, repeats: int = 1, gap_ms: int = 70, post_ms: int = 280) -> None:
+        self.client.scroll_at(int(x), int(y), int(delta), repeats=repeats, gap_ms=gap_ms, post_ms=post_ms)
+
+    def open_map(self) -> None:
+        self.client.key_hold("m", hold_ms=80, post_ms=800)
+
+    def ensure_safe(self) -> None:
+        self.client.ensure_can_control()
+
+    def close(self) -> None:
+        try:
+            self.client.neutral()
+        except Exception:
+            pass
+
+
+def make_backend(name: str = "win32", and_b=None, pc_client=None) -> TeleportBackend:
     """Factory: build the capture/input adapter for the requested backend."""
     key = (name or "win32").strip().lower()
     if key == "win32":
         return Win32TeleportBackend()
     if key == "android_scrcpy":
         return AndroidTeleportBackend(and_b)
+    if key == "pc_bridge":
+        return PCBridgeTeleportBackend(pc_client)
     raise ValueError(f"unknown teleport backend: {name!r}")
 
 # Common planet aliases -> canonical substrings seen in Star Rail Map ("星轨航图")
@@ -2121,21 +2166,24 @@ def teleport_to_nearest_anchor(
     backend: str = "win32",
     floor: str | None = None,
     and_b=None,
+    pc_client=None,
     timeout_s: float = 40.0,
 ) -> dict[str, Any]:
     """Programmatic entry point: teleport to the nearest realm anchor.
 
     Args:
-        backend:  ``"win32"`` (default) or ``"android_scrcpy"``.
-        floor:    optional floor button text to switch to first (e.g. ``"-1层"``).
-        and_b:    injected ``backends.android_scrcpy`` module (optional, for tests).
+        backend:   ``"win32"`` (default), ``"android_scrcpy"``, or ``"pc_bridge"``.
+        floor:     optional floor button text to switch to first (e.g. ``"-1层"``).
+        and_b:     injected ``backends.android_scrcpy`` module (optional, for tests).
+        pc_client: injected ``backends.pc_bridge.PCBridgeClient`` (optional, for tests).
         timeout_s: max seconds spent hunting for the anchor.
 
     Returns:
         ``{"ok": bool, "anchor": str|None, "floor": str, "landing": {...}}``
     """
     try:
-        with TeleportRunner(backend=backend, io=make_backend(backend, and_b) if backend == "android_scrcpy" else None) as runner:
+        io = make_backend(backend, and_b=and_b, pc_client=pc_client) if backend in ("android_scrcpy", "pc_bridge") else None
+        with TeleportRunner(backend=backend, io=io) as runner:
             return runner.teleport_to_nearest_anchor(floor=floor, timeout_s=timeout_s)
     except Exception as exc:
         return {"ok": False, "anchor": None, "floor": floor or "", "reason": f"EXC:{exc}"}
@@ -2144,6 +2192,7 @@ def teleport_to_nearest_anchor(
 def teleport_via_quest_goto(
     backend: str = "win32",
     and_b=None,
+    pc_client=None,
     timeout_s: float = 30.0,
 ) -> dict[str, Any]:
     """Programmatic entry point: teleport to the tracked quest via map 前往 flow.
@@ -2152,8 +2201,9 @@ def teleport_via_quest_goto(
     currently shows, and 前往 teleports to the quest's real location.
 
     Args:
-        backend:  ``"win32"`` (default) or ``"android_scrcpy"``.
-        and_b:    injected ``backends.android_scrcpy`` module (optional, for tests).
+        backend:   ``"win32"`` (default), ``"android_scrcpy"``, or ``"pc_bridge"``.
+        and_b:     injected ``backends.android_scrcpy`` module (optional, for tests).
+        pc_client: injected ``backends.pc_bridge.PCBridgeClient`` (optional, for tests).
         timeout_s: overall budget; landing verification itself is capped at ≤8s.
 
     Returns:
@@ -2161,7 +2211,8 @@ def teleport_via_quest_goto(
           "confirmed": bool, "landing": {...}, "reason": str}``
     """
     try:
-        with TeleportRunner(backend=backend, io=make_backend(backend, and_b) if backend == "android_scrcpy" else None) as runner:
+        io = make_backend(backend, and_b=and_b, pc_client=pc_client) if backend in ("android_scrcpy", "pc_bridge") else None
+        with TeleportRunner(backend=backend, io=io) as runner:
             return runner.teleport_via_quest_goto(timeout_s=timeout_s)
     except Exception as exc:
         return {
@@ -2185,7 +2236,7 @@ def main() -> int:
     ap.add_argument("--list-anchors", action="store_true", help="Scan & print visible Space Anchors on current map")
     ap.add_argument("--nearest-anchor", action="store_true", help="Teleport to the nearest realm anchor on the current map")
     ap.add_argument("--quest-goto", action="store_true", help="Teleport to the tracked quest via map gold diamond 前往 flow")
-    ap.add_argument("--backend", type=str, default="win32", choices=["win32", "android_scrcpy"],
+    ap.add_argument("--backend", type=str, default="win32", choices=["win32", "android_scrcpy", "pc_bridge"],
                     help="Capture/input backend (default: win32)")
     ap.add_argument("--offline-image", type=str, default=None, help="Run offline anchor/header/floor detection on a screenshot (canary test)")
     ap.add_argument("--verbose", "-v", action="store_true", help="Print detailed progress logs to stderr")

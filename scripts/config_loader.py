@@ -44,6 +44,9 @@ DEFAULTS: dict[str, Any] = {
     "android_display_spec": "1280x720/240",
     "android_scrcpy_jar": "",
     "android_cmd_port": 27190,
+    "pc_bridge_host": "127.0.0.1",
+    "pc_bridge_port": 27191,
+    "pc_bridge_caller": "hsr-agent",
 }
 
 
@@ -72,11 +75,14 @@ def load_config() -> dict[str, Any]:
         "HSR_ANDROID_DISPLAY": "android_display_spec",
         "HSR_ANDROID_SCRCPY_JAR": "android_scrcpy_jar",
         "HSR_ANDROID_CMD_PORT": "android_cmd_port",
+        "HSR_PC_BRIDGE_HOST": "pc_bridge_host",
+        "HSR_PC_BRIDGE_PORT": "pc_bridge_port",
+        "HSR_PC_BRIDGE_CALLER": "pc_bridge_caller",
     }
     for env_key, cfg_key in env_map.items():
         val = os.environ.get(env_key, "").strip()
         if val:
-            cfg[cfg_key] = int(val) if cfg_key == "android_cmd_port" and val.isdigit() else val
+            cfg[cfg_key] = int(val) if cfg_key in ("android_cmd_port", "pc_bridge_port") and val.isdigit() else val
     return cfg
 
 
@@ -107,7 +113,22 @@ def get_bili_cookie_file() -> str:
 
 def get_backend() -> str:
     val = str(get_config("backend", "win32") or "win32").strip().lower()
-    return val if val in ("win32", "android_scrcpy") else "win32"
+    return val if val in ("win32", "android_scrcpy", "pc_bridge") else "win32"
+
+
+def get_pc_bridge_host() -> str:
+    return str(get_config("pc_bridge_host", "127.0.0.1") or "127.0.0.1").strip()
+
+
+def get_pc_bridge_port() -> int:
+    try:
+        return int(get_config("pc_bridge_port", 27191))
+    except Exception:
+        return 27191
+
+
+def get_pc_bridge_caller() -> str:
+    return str(get_config("pc_bridge_caller", "hsr-agent") or "hsr-agent").strip()
 
 
 def get_android_adb_serial() -> str:
@@ -188,6 +209,7 @@ if __name__ == "__main__":
         "android_serial_configured": bool(get_android_adb_serial()),
         "android_display_spec": get_android_display_spec(),
         "android_scrcpy_jar_exists": bool(get_android_scrcpy_jar() and os.path.exists(get_android_scrcpy_jar())),
+        "pc_bridge_endpoint": f"{get_pc_bridge_host()}:{get_pc_bridge_port()}",
         "resolution": list(get_resolution()),
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))

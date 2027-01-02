@@ -829,6 +829,12 @@ def main():
         fg = "android_scrcpy"
         is_game = True
         im = and_b.capture_pil_image()
+    elif config_loader.get_backend() == "pc_bridge":
+        from backends import pc_bridge as pcb
+
+        fg = "pc_bridge"
+        is_game = True
+        im = pcb.capture_pil_image()
     else:
         fg = get_foreground_title()
         is_game = fg.strip() in ("崩坏：星穹铁道", "Honkai: Star Rail")
