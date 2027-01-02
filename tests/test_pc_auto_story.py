@@ -1252,5 +1252,381 @@ class TestPCAutoStoryTurnVerifyAndInputRetry(unittest.TestCase):
             fake.neutral.assert_called()  # once from the retry path (+ once in finally)
 
 
+class TestPCAutoStoryFLoopGuard(unittest.TestCase):
+    @staticmethod
+    def _world_f_info(has_f: bool = True) -> dict:
+        return {
+            "state": "world",
+            "size": [1920, 1080],
+            "heading_deg": 0.0,
+            "heading_iou": 0.9,
+            "camera_deg": 0.0,
+            "camera_snr": 8.0,
+            "has_f": has_f,
+            "f_ratio": 0.9 if has_f else 0.0,
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+        }
+
+    @staticmethod
+    def _ui_info() -> dict:
+        return {
+            "state": "ui_or_dialogue",
+            "size": [1920, 1080],
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+        }
+
+    @staticmethod
+    def _make_world_frame(shift_x: int = 0) -> Image.Image:
+        return TestPCAutoStoryStallTurnAndMapGoto._make_world_image(shift_x=shift_x, shift_y=0)
+
+    def _run_args(self, td: str, max_steps: int) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            max_steps=max_steps,
+            max_minutes=1.0,
+            interval_s=0.0,
+            no_skip=False,
+            no_focus=True,
+            no_initial_map_goto=True,
+            dry_run=False,
+            stop_file=str(pathlib.Path(td) / "last_stop.json"),
+        )
+
+    def test_repeated_f_triggers_cooldown_and_navigates_with_garbled_ocr(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        stationary = self._make_world_frame(0)
+        fake.capture_pil_image.return_value = stationary
+        # Garbled OCR text changing every frame must still hit the repeated-F guard.
+        ocr_texts = [". , |", "调查", "调香", "| .", "·", "调查", "查"]
+        emitted: list[dict] = []
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=self._world_f_info(True)),
+                mock.patch.object(pas.obs_mod, "ocr_f_prompt_text", side_effect=ocr_texts),
+                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                mock.patch.object(pas, "_emit", side_effect=emitted.append),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+            ):
+                rc = pas.run_loop(self._run_args(td, 7), client=fake)
+        self.assertEqual(rc, 0)
+        keys = [c.args[0] for c in fake.key_hold.call_args_list]
+        # 3 consecutive F presses -> cooldown triggers on step 3 (presses V) -> steps 4..6 run nav_sprint (w+shift)
+        self.assertEqual(keys[:4], ["f", "f", "f", "v"])
+        self.assertIn("w+shift", keys[4:])
+        cooldown_notes = [c for c in fake.note.call_args_list if c.args and c.args[0] == "f_loop_cooldown"]
+        self.assertGreaterEqual(len(cooldown_notes), 3)
+        # During cooldown navigation steps, stall_streak must NOT be zeroed out by F presses.
+        steps = [e for e in emitted if e["kind"] == "step"]
+        self.assertGreaterEqual(steps[-1]["stall_streak"], 1)
+
+    def test_f_loop_resets_on_minimap_move_during_cooldown(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        still = self._make_world_frame(0)
+        moved = self._make_world_frame(16)
+        # steps 0..2: press F (still); step 3: cooldown (still, press v); step 4: moved far -> resets & presses F
+        fake.capture_pil_image.side_effect = [still, still, still, still, moved]
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=self._world_f_info(True)),
+                mock.patch.object(pas.obs_mod, "ocr_f_prompt_text", return_value="调查"),
+                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(self._run_args(td, 5), client=fake)
+        self.assertEqual(rc, 0)
+        keys = [c.args[0] for c in fake.key_hold.call_args_list]
+        self.assertEqual(keys, ["f", "f", "f", "v", "f"])
+
+    def test_f_loop_resets_when_prompt_disappears_or_leaving_world(self):
+        # Case A: prompt disappears for 1 step after cooldown starts
+        fake_a = mock.MagicMock()
+        fake_a.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        fake_a.capture_pil_image.return_value = self._make_world_frame(0)
+        states_a = [
+            self._world_f_info(True),
+            self._world_f_info(True),
+            self._world_f_info(True),
+            self._world_f_info(True),   # cooldown -> press v
+            self._world_f_info(False),  # prompt gone -> reset
+            self._world_f_info(True),   # allowed to press f again
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                mock.patch.object(pas, "classify_pc_state", side_effect=states_a),
+                mock.patch.object(pas.obs_mod, "ocr_f_prompt_text", return_value="调查"),
+                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                self.assertEqual(pas.run_loop(self._run_args(td, 6), client=fake_a), 0)
+        self.assertEqual([c.args[0] for c in fake_a.key_hold.call_args_list], ["f", "f", "f", "v", "w+shift", "f"])
+
+        # Case B: entering ui_or_dialogue resets cooldown and streak
+        fake_b = mock.MagicMock()
+        fake_b.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        fake_b.capture_pil_image.return_value = self._make_world_frame(0)
+        states_b = [
+            self._world_f_info(True),
+            self._world_f_info(True),
+            self._world_f_info(True),
+            self._world_f_info(True),   # cooldown -> press v
+            self._ui_info(),            # leaves world -> reset
+            self._world_f_info(True),   # allowed to press f again
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                mock.patch.object(pas, "classify_pc_state", side_effect=states_b),
+                mock.patch.object(pas.obs_mod, "ocr_f_prompt_text", return_value="调查"),
+                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                self.assertEqual(pas.run_loop(self._run_args(td, 6), client=fake_b), 0)
+        self.assertEqual([c.args[0] for c in fake_b.key_hold.call_args_list], ["f", "f", "f", "v", "f", "f"])
+
+    def test_blocked_f_prompt_stops_even_during_cooldown(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        fake.capture_pil_image.return_value = self._make_world_frame(0)
+        # steps 0..2: press F; step 3: enters cooldown; step 4: blocked prompt MUST stop immediately
+        ocr_texts = ["调查", "调查", "调查", "调查", "领取全部奖励"]
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=self._world_f_info(True)),
+                mock.patch.object(pas.obs_mod, "ocr_f_prompt_text", side_effect=ocr_texts),
+                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(self._run_args(td, 8), client=fake)
+            self.assertEqual(rc, 0)
+            data = json.loads(stop_file.read_text(encoding="utf-8"))
+        self.assertTrue(data["reason"].startswith("blocked-f-prompt:"))
+        self.assertEqual(data["steps_run"], 5)
+        self.assertEqual([c.args[0] for c in fake.key_hold.call_args_list], ["f", "f", "f", "v"])
+
+
+class TestPCAutoStoryTransientCaptureRetry(unittest.TestCase):
+    @staticmethod
+    def _ui_info() -> dict:
+        return {
+            "state": "ui_or_dialogue",
+            "size": [1920, 1080],
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+        }
+
+    def test_is_transient_capture_error_marker_matching(self):
+        self.assertTrue(
+            pas._is_transient_capture_error(
+                pas.pcb.PCBridgeError("Empty/Black/Flat capture; real game pixels unverified")
+            )
+        )
+        self.assertFalse(pas._is_transient_capture_error(pas.pcb.PCBridgeError("target window is not foreground")))
+        self.assertFalse(pas._is_transient_capture_error(pas.pcb.PCBridgeError("connection reset")))
+        self.assertFalse(pas._is_transient_capture_error(RuntimeError("empty/black/flat capture")))
+
+    def test_run_loop_retries_transient_black_capture_and_recovers(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        good = Image.new("RGB", (1920, 1080), color=(40, 60, 80))
+        transient = pas.pcb.PCBridgeError("empty/black/flat capture; real game pixels unverified")
+        fake.capture_pil_image.side_effect = [transient, transient, good]
+        with tempfile.TemporaryDirectory() as td:
+            args = types.SimpleNamespace(
+                max_steps=1,
+                max_minutes=1.0,
+                interval_s=0.0,
+                no_skip=False,
+                no_focus=True,
+                dry_run=False,
+                stop_file=str(pathlib.Path(td) / "last_stop.json"),
+            )
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=self._ui_info()),
+                mock.patch.object(pas.time, "sleep") as sleep_mock,
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(args, client=fake)
+        self.assertEqual(rc, 0)
+        self.assertEqual(fake.capture_pil_image.call_count, 3)
+        self.assertEqual(sleep_mock.call_args_list, [mock.call(pas.TRANSIENT_CAPTURE_RETRY_SLEEP_S)] * 2)
+        retry_notes = [c for c in fake.note.call_args_list if c.args and c.args[0] == "capture_transient_retry_ok"]
+        self.assertEqual(len(retry_notes), 1)
+        self.assertIn("2", retry_notes[0].kwargs.get("reason", ""))
+
+    def test_transient_capture_exhausted_raises_and_writes_stop_handoff(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        transient = pas.pcb.PCBridgeError("empty/black/flat capture; real game pixels unverified")
+        fake.capture_pil_image.side_effect = [transient] * (pas.TRANSIENT_CAPTURE_RETRIES + 2)
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            args = types.SimpleNamespace(
+                max_steps=2,
+                max_minutes=1.0,
+                interval_s=0.0,
+                no_skip=False,
+                no_focus=True,
+                dry_run=False,
+                stop_file=str(stop_file),
+            )
+            with (
+                mock.patch.object(pas.time, "sleep") as sleep_mock,
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                with self.assertRaisesRegex(pas.pcb.PCBridgeError, "empty/black/flat"):
+                    pas.run_loop(args, client=fake)
+            data = json.loads(stop_file.read_text(encoding="utf-8"))
+        self.assertEqual(fake.capture_pil_image.call_count, pas.TRANSIENT_CAPTURE_RETRIES + 1)
+        self.assertEqual(sleep_mock.call_count, pas.TRANSIENT_CAPTURE_RETRIES)
+        self.assertFalse(data["ok"])
+        self.assertTrue(data["reason"].startswith("exception:PCBridgeError:empty/black/flat"))
+        fake.neutral.assert_called_once()
+
+    def test_non_transient_pc_bridge_error_is_not_retried(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        fake.capture_pil_image.side_effect = pas.pcb.PCBridgeError("window is not foreground")
+        with tempfile.TemporaryDirectory() as td:
+            args = types.SimpleNamespace(
+                max_steps=2,
+                max_minutes=1.0,
+                interval_s=0.0,
+                no_skip=False,
+                no_focus=True,
+                dry_run=False,
+                stop_file=str(pathlib.Path(td) / "last_stop.json"),
+            )
+            with (
+                mock.patch.object(pas.time, "sleep") as sleep_mock,
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                with self.assertRaisesRegex(pas.pcb.PCBridgeError, "not foreground"):
+                    pas.run_loop(args, client=fake)
+        self.assertEqual(fake.capture_pil_image.call_count, 1)
+        sleep_mock.assert_not_called()
+
+
+class TestPCAutoStoryPhotoSuccessPopup(unittest.TestCase):
+    @staticmethod
+    def _non_flat_frame(size: tuple[int, int] = (1920, 1080)) -> Image.Image:
+        w, h = size
+        arr = np.full((h, w, 3), 25, dtype=np.uint8)
+        arr[h // 4 :, :] = 180
+        arr[int(h * 0.05) : int(h * 0.10), int(w * 0.45) : int(w * 0.55)] = (220, 195, 140)
+        return Image.fromarray(arr)
+
+    def test_photo_close_btn_scales_to_1080p_and_1440p(self):
+        self.assertEqual(ui_coords.ref_to_client(*pas.PHOTO_CLOSE_BTN_REF, 1920, 1080), (1862, 44))
+        self.assertEqual(ui_coords.ref_to_client(*pas.PHOTO_CLOSE_BTN_REF, 2560, 1440), (2482, 59))
+
+    def test_detect_photo_success_popup_matches_and_rejects_noise(self):
+        im_1080 = self._non_flat_frame((1920, 1080))
+        im_1440 = self._non_flat_frame((2560, 1440))
+        hit_ocr = mock.MagicMock(return_value=([([[0, 0], [100, 0], [100, 30], [0, 30]], "拍摄成功", 0.96)], 0.01))
+        with mock.patch.object(pas.obs_mod, "_get_ocr", return_value=hit_ocr):
+            res = pas.detect_photo_success_popup(im_1080)
+            self.assertTrue(res["found"])
+            self.assertEqual(res["text"], "拍摄成功")
+            self.assertEqual(res["click_xy"], [1862, 44])
+            res_1440 = pas.detect_photo_success_popup(im_1440)
+            self.assertTrue(res_1440["found"])
+            self.assertEqual(res_1440["click_xy"], [2482, 59])
+
+        # Non-matching text (ordinary dialogue/UI) must not trigger
+        miss_ocr = mock.MagicMock(return_value=([([[0, 0], [100, 0], [100, 30], [0, 30]], "星穹列车", 0.95)], 0.01))
+        with mock.patch.object(pas.obs_mod, "_get_ocr", return_value=miss_ocr):
+            self.assertFalse(pas.detect_photo_success_popup(im_1080)["found"])
+
+        # Flat frames must be rejected without calling OCR
+        ocr_guard = mock.MagicMock()
+        with mock.patch.object(pas.obs_mod, "_get_ocr", return_value=ocr_guard):
+            for color in ((0, 0, 0), (255, 255, 255)):
+                self.assertFalse(pas.detect_photo_success_popup(Image.new("RGB", (1920, 1080), color=color))["found"])
+        ocr_guard.assert_not_called()
+
+        # OCR failure must not raise
+        with mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=RuntimeError("ocr down")):
+            self.assertFalse(pas.detect_photo_success_popup(im_1080)["found"])
+
+    def test_classify_pc_state_checks_photo_popup_only_in_fallback_branch(self):
+        im = self._non_flat_frame((1920, 1080))
+        photo_hit = {"found": True, "text": "拍摄成功", "score": 0.95, "click_xy": [1862, 44]}
+        with (
+            mock.patch.object(pas.obs_mod, "detect_minimap_heading", return_value=(-1.0, 0.0)),
+            mock.patch.object(pas.obs_mod, "detect_combat_state", return_value={"in_combat": False}),
+            mock.patch.object(pas.obs_mod, "detect_f_prompt", return_value=(False, 0.0)),
+            mock.patch.object(pas, "detect_skip_confirm_dialog", return_value={"found": False}),
+            mock.patch.object(pas, "detect_skip_button", return_value={"found": False}),
+            mock.patch.object(pas, "detect_photo_success_popup", return_value=photo_hit) as photo_mock,
+        ):
+            st = pas.classify_pc_state(im)
+        self.assertEqual(st["state"], "photo_success")
+        self.assertEqual(st["photo"]["click_xy"], [1862, 44])
+        photo_mock.assert_called_once()
+
+        # World state must not invoke photo popup OCR
+        with (
+            mock.patch.object(pas.obs_mod, "detect_minimap_heading", return_value=(90.0, 0.9)),
+            mock.patch.object(pas.obs_mod, "detect_minimap_camera", return_value=(90.0, 8.0)),
+            mock.patch.object(pas.obs_mod, "detect_combat_state", return_value={"in_combat": False}),
+            mock.patch.object(pas.obs_mod, "detect_f_prompt", return_value=(False, 0.0)),
+            mock.patch.object(pas, "detect_skip_confirm_dialog", return_value={"found": False}),
+            mock.patch.object(pas, "detect_skip_button", return_value={"found": False}),
+            mock.patch.object(pas, "detect_photo_success_popup", return_value=photo_hit) as photo_mock2,
+        ):
+            st2 = pas.classify_pc_state(im)
+        self.assertEqual(st2["state"], "world")
+        photo_mock2.assert_not_called()
+
+    def test_run_loop_closes_photo_popup_once_then_falls_back_to_ui_stuck_esc(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        fake.capture_pil_image.return_value = self._non_flat_frame((1920, 1080))
+        photo_state = {
+            "state": "photo_success",
+            "size": [1920, 1080],
+            "photo": {"found": True, "text": "拍摄成功", "score": 0.97, "click_xy": [1862, 44]},
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            args = types.SimpleNamespace(
+                max_steps=6,
+                max_minutes=1.0,
+                interval_s=0.0,
+                no_skip=False,
+                no_focus=True,
+                dry_run=False,
+                stop_file=str(pathlib.Path(td) / "last_stop.json"),
+            )
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=photo_state),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(args, client=fake)
+        self.assertEqual(rc, 0)
+        # Clicks X only once, then falls back to ui_stuck -> press_f_advance -> press_esc_unstick
+        self.assertEqual(fake.click_at.call_args_list, [mock.call(1862, 44, post_ms=700)])
+        keys = [c.args[0] for c in fake.key_hold.call_args_list]
+        self.assertEqual(keys, ["f", "f", "f", "esc", "esc"])
+        close_notes = [c for c in fake.note.call_args_list if c.args and c.args[0] == "close_photo_popup(1862,44)"]
+        self.assertEqual(len(close_notes), 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

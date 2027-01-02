@@ -68,6 +68,9 @@ except Exception:
 # so `ui_coords.ref_to_client` scales accurately to 1080p / 1440p / 4K.
 SKIP_BTN_REF = (1944, 80)          # 1920x1080 -> (1458, 60)
 CONFIRM_BTN_REF = (1549, 1013)     # 1920x1080 -> (1162, 760)
+PHOTO_CLOSE_BTN_REF = (2482, 59)   # 1920x1080 -> (1862, 44)
+PHOTO_TITLE_ROI_NORM = (0.35, 0.035, 0.65, 0.12)
+PHOTO_SUCCESS_KEYWORDS = ("拍摄成功",)
 SKIP_SCORE_MIN = 0.55
 CONFIRM_STRIP_MIN = 195.0
 CONFIRM_TOP_MIN = 195.0
@@ -104,6 +107,18 @@ CAPTURE_FREEZE_STREAK_LIMIT = 4
 # commanded step by >TURN_VERIFY_OVERSHOOT_RATIO or went the wrong way.
 TURN_VERIFY_OVERSHOOT_RATIO = 1.8
 TURN_VERIFY_PPD_FLOOR = 10.0
+# Repeated-F loop guard (2027-01-02 incident): repeatable flavor-text prompts
+# (e.g. "调查" on a cocoon) keep showing `has_f=True` in world state after F is
+# pressed. After F_LOOP_MAX_PRESSES consecutive presses without leaving world,
+# losing the prompt, or moving on the minimap, ignore F for F_LOOP_COOLDOWN_STEPS
+# and fall through to normal navigation (V / nav_sprint) so we walk away.
+F_LOOP_MAX_PRESSES = 3
+F_LOOP_COOLDOWN_STEPS = 6
+# Transient empty/black/flat capture retry (2027-01-02 fade-to-black incident):
+# scene transitions can yield a single empty/black/flat frame before recovering.
+TRANSIENT_CAPTURE_RETRIES = 3
+TRANSIENT_CAPTURE_RETRY_SLEEP_S = 1.2
+_TRANSIENT_CAPTURE_MARKERS = ("empty/black/flat",)
 
 # Pure-geometric 34x26 Sobel template for HSR dialogue hollow `▷|` icon (1080p space).
 _SKIP_TEMPLATE_CACHE: np.ndarray | None = None
@@ -223,6 +238,44 @@ def detect_minimap_gold_target(im: Image.Image) -> tuple[int, int] | None:
     return best[1] if best else None
 
 
+def detect_photo_success_popup(im: Image.Image) -> dict[str, Any]:
+    """Detect the top-centered '拍摄成功' photo result popup and its close '×' button."""
+    w, h = im.size
+    cx, cy = ui_coords.ref_to_client(PHOTO_CLOSE_BTN_REF[0], PHOTO_CLOSE_BTN_REF[1], w, h)
+    result: dict[str, Any] = {"found": False, "text": "", "score": 0.0, "click_xy": [cx, cy]}
+    try:
+        frame_gray = np.array(im.resize((320, 180), Image.BILINEAR).convert("L"), dtype=np.float32)
+        if float(np.std(frame_gray)) < 9.0:
+            return result
+        x1 = max(0, int(round(w * PHOTO_TITLE_ROI_NORM[0])))
+        y1 = max(0, int(round(h * PHOTO_TITLE_ROI_NORM[1])))
+        x2 = min(w, int(round(w * PHOTO_TITLE_ROI_NORM[2])))
+        y2 = min(h, int(round(h * PHOTO_TITLE_ROI_NORM[3])))
+        if x2 <= x1 or y2 <= y1:
+            return result
+        crop = im.crop((x1, y1, x2, y2))
+        crop_gray = np.array(crop.convert("L"), dtype=np.float32)
+        if float(np.std(crop_gray)) < 5.0:
+            return result
+        ocr = obs_mod._get_ocr()
+        res, _ = ocr(np.array(crop))
+        if not res:
+            return result
+        for item in res:
+            if not item or len(item) < 3:
+                continue
+            raw_txt, score = str(item[1]).strip(), float(item[2])
+            norm_txt = "".join(raw_txt.split())
+            if score >= 0.5 and any(kw in norm_txt for kw in PHOTO_SUCCESS_KEYWORDS):
+                result["found"] = True
+                result["text"] = raw_txt
+                result["score"] = round(score, 4)
+                break
+    except Exception:
+        return result
+    return result
+
+
 def classify_pc_state(im: Image.Image) -> dict[str, Any]:
     hdg, iou = obs_mod.detect_minimap_heading(im)
     cam, snr = obs_mod.detect_minimap_camera(im) if iou >= WORLD_IOU_MIN else (-1.0, 0.0)
@@ -230,6 +283,9 @@ def classify_pc_state(im: Image.Image) -> dict[str, Any]:
     has_f, f_ratio = obs_mod.detect_f_prompt(im)
     confirm = detect_skip_confirm_dialog(im)
     skip = detect_skip_button(im)
+    w, h = im.size
+    px, py = ui_coords.ref_to_client(PHOTO_CLOSE_BTN_REF[0], PHOTO_CLOSE_BTN_REF[1], w, h)
+    photo: dict[str, Any] = {"found": False, "text": "", "score": 0.0, "click_xy": [px, py]}
 
     if confirm["found"]:
         state = "dialogue_confirm"
@@ -240,7 +296,8 @@ def classify_pc_state(im: Image.Image) -> dict[str, Any]:
     elif skip["found"]:
         state = "dialogue_skip"
     else:
-        state = "ui_or_dialogue"
+        photo = detect_photo_success_popup(im)
+        state = "photo_success" if photo["found"] else "ui_or_dialogue"
 
     return {
         "state": state,
@@ -254,6 +311,7 @@ def classify_pc_state(im: Image.Image) -> dict[str, Any]:
         "combat": combat,
         "skip": skip,
         "confirm": confirm,
+        "photo": photo,
     }
 
 
@@ -362,6 +420,37 @@ def _verify_turn_overshoot(
     if adapted == px_per_deg:
         return px_per_deg, ""
     return adapted, f" ppd={px_per_deg:.2f}->{adapted:.2f}(act={actual:.1f})"
+
+
+def _is_transient_capture_error(exc: BaseException) -> bool:
+    if not isinstance(exc, pcb.PCBridgeError):
+        return False
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _TRANSIENT_CAPTURE_MARKERS)
+
+
+def _capture_with_transient_retry(
+    cli: Any,
+    *,
+    max_retries: int = TRANSIENT_CAPTURE_RETRIES,
+    sleep_s: float = TRANSIENT_CAPTURE_RETRY_SLEEP_S,
+) -> tuple[Image.Image, int]:
+    """Capture a frame, retrying briefly on transient empty/black/flat PCBridgeError.
+
+    Only retries errors matching `_TRANSIENT_CAPTURE_MARKERS` (e.g. fade-to-black
+    scene transitions). All other PCBridgeError / Exception types propagate immediately.
+    Returns `(image, retry_count)`.
+    """
+    attempts = 0
+    while True:
+        try:
+            return cli.capture_pil_image(), attempts
+        except pcb.PCBridgeError as exc:
+            if not _is_transient_capture_error(exc) or attempts >= max_retries:
+                raise
+            attempts += 1
+            if sleep_s > 0:
+                time.sleep(sleep_s)
 
 
 def _capture_freeze_recovery_check(cli: Any, ref_im: Image.Image | None) -> tuple[bool, float]:
@@ -673,6 +762,10 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
     speed_off_streak = 0
     auto_click_attempts = 0
     speed_click_attempts = 0
+    f_press_streak = 0
+    f_anchor_im: Image.Image | None = None
+    f_cooldown_steps = 0
+    photo_close_attempts = 0
     stop_reason = "max-steps"
     started = False
 
@@ -723,7 +816,15 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                 stop_reason = "max-minutes"
                 break
 
-            im = cli.capture_pil_image()
+            im, cap_retries = _capture_with_transient_retry(cli)
+            if cap_retries > 0:
+                try:
+                    cli.note(
+                        "capture_transient_retry_ok",
+                        reason=f"recovered after {cap_retries} empty/black/flat retry(s)",
+                    )
+                except Exception:
+                    pass
             steps_run += 1
             info = classify_pc_state(im)
             delta = _frame_delta(prev_im, im)
@@ -742,6 +843,8 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                 speed_off_streak = 0
                 auto_click_attempts = 0
                 speed_click_attempts = 0
+            if state != "photo_success":
+                photo_close_attempts = 0
             if state != "world":
                 stall_anchor_im = None
                 unmoved_blind_streak = 0
@@ -750,6 +853,9 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                 freeze_turn_seen = False
                 prev_turn_err = None
                 prev_desired_hdg = None
+                f_press_streak = 0
+                f_anchor_im = None
+                f_cooldown_steps = 0
 
             if state == "dialogue_confirm":
                 if skip_clicks >= MAX_SKIP_CLICKS:
@@ -861,16 +967,62 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                         stop_reason = f"blocked-f-prompt:{kw}"
                         cli.note("safety_stop", state=state, reason=stop_reason)
                         break
+                    # Real minimap displacement means we left the previous prompt
+                    # (possibly entering a new one); clear the loop guard.
+                    if f_anchor_im is not None:
+                        f_mm = _minimap_motion_px(f_anchor_im, im)
+                        if f_mm is not None and f_mm[0] >= MINIMAP_MOVE_RESET_PX:
+                            f_press_streak = 0
+                            f_anchor_im = None
+                            f_cooldown_steps = 0
+                    ignore_f = False
+                    if f_cooldown_steps > 0:
+                        f_cooldown_steps -= 1
+                        ignore_f = True
+                        cli.note(
+                            "f_loop_cooldown",
+                            state=state,
+                            reason=f"skip_f remaining={f_cooldown_steps}/{F_LOOP_COOLDOWN_STEPS} txt={f_txt[:20]}",
+                        )
+                    elif f_press_streak >= F_LOOP_MAX_PRESSES:
+                        prev_streak = f_press_streak
+                        f_press_streak = 0
+                        f_cooldown_steps = max(0, F_LOOP_COOLDOWN_STEPS - 1)
+                        ignore_f = True
+                        cli.note(
+                            "f_loop_cooldown",
+                            state=state,
+                            reason=(
+                                f"triggered after {prev_streak} presses; "
+                                f"skip_f remaining={f_cooldown_steps}/{F_LOOP_COOLDOWN_STEPS} txt={f_txt[:20]}"
+                            ),
+                        )
+                else:
+                    ignore_f = True
+                    f_press_streak = 0
+                    f_anchor_im = None
+                    f_cooldown_steps = 0
+
+                if info["has_f"] and not ignore_f:
+                    if f_anchor_im is None:
+                        f_anchor_im = im
+                    f_press_streak += 1
                     cli.key_hold("f", hold_ms=100, post_ms=600)
                     action_taken = f"press_f({f_txt[:20]})"
                     last_action = action_taken
-                    stall_streak = 0
-                    unmoved_blind_streak = 0
-                    stall_anchor_im = None
-                    peel_attempted_for_anchor = False
-                    freeze_streak = 0
-                    freeze_turn_seen = False
-                    cli.note(action_taken, state=state, reason="interact prompt detected")
+                    if f_press_streak == 1:
+                        stall_streak = 0
+                        unmoved_blind_streak = 0
+                        stall_anchor_im = None
+                        peel_attempted_for_anchor = False
+                        freeze_streak = 0
+                    if delta >= STALL_DELTA_MIN:
+                        freeze_turn_seen = False
+                    cli.note(
+                        action_taken,
+                        state=state,
+                        reason=f"interact prompt detected ({f_press_streak}/{F_LOOP_MAX_PRESSES})",
+                    )
                 else:
                     if not navigation_started:
                         cli.key_hold("v", hold_ms=100, post_ms=600)
@@ -1092,8 +1244,21 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                         last_action = action_taken
                         cli.note(action_taken, state=state, reason=f"{mm_note} delta={delta:.2f} stall={stall_streak}{turn_note}")
 
+            elif state == "photo_success" and photo_close_attempts < 1:
+                photo_close_attempts += 1
+                cx, cy = info["photo"]["click_xy"]
+                cli.click_at(cx, cy, post_ms=700)
+                stall_streak = 0
+                action_taken = f"close_photo_popup({cx},{cy})"
+                last_action = action_taken
+                cli.note(
+                    action_taken,
+                    state=state,
+                    reason=f"text={info['photo'].get('text', '')} score={info['photo'].get('score', 0.0)}",
+                )
+
             else:
-                # ui_or_dialogue
+                # ui_or_dialogue (also photo_success fallback after close click fails)
                 if delta < 1.2:
                     ui_stuck += 1
                     _snap("ui_stuck")
