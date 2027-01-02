@@ -41,6 +41,8 @@ SCRIPTS_DIR = TOOLS_DIR.parent
 ROOT_DIR = SCRIPTS_DIR.parent
 DEFAULT_STOP_FILE = ROOT_DIR / "cache" / "pc_bridge" / "last_stop.json"
 DEFAULT_STATE_FILE = ROOT_DIR / "cache" / "pc_bridge" / "story_state.json"
+STALL_DIR = ROOT_DIR / "cache" / "pc_bridge" / "stalls"
+STALL_SNAPSHOT_KEEP = 20
 AUDIT_LOG_HINT = (
     "Lumine2-9070GRE/standalone/windows-rocm-dev5/audit_log.py "
     "(results/logs/audit/activity.jsonl) / pc_bridge note RPC"
@@ -406,6 +408,64 @@ def _resolve_state_file(args) -> pathlib.Path | None:
     return DEFAULT_STATE_FILE
 
 
+def _resolve_stall_dir(args) -> pathlib.Path | None:
+    """Stall snapshot directory; None disables writes (dry-run).
+
+    Defaults to `stalls/` next to the stop file (cache/pc_bridge/stalls).
+    """
+    explicit = getattr(args, "stall_dir", None)
+    if explicit:
+        return pathlib.Path(explicit)
+    if getattr(args, "dry_run", False):
+        return None
+    stop_file = _resolve_stop_file(args)
+    if stop_file is not None:
+        return stop_file.parent / "stalls"
+    return STALL_DIR
+
+
+def _prune_stall_snapshots(out_dir: pathlib.Path, keep: int = STALL_SNAPSHOT_KEEP) -> None:
+    """Keep only the newest `keep` stall_step*.jpg files (best-effort)."""
+    if keep <= 0:
+        return
+    try:
+        files = [p for p in out_dir.glob("stall_step*.jpg") if p.is_file()]
+        files.sort(key=lambda p: (p.stat().st_mtime, p.name))
+        for old in files[:-keep]:
+            old.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def save_stall_snapshot(
+    frame: Image.Image | None,
+    *,
+    step: int,
+    event: str,
+    out_dir: pathlib.Path | str | None = STALL_DIR,
+    keep: int = STALL_SNAPSHOT_KEEP,
+) -> str | None:
+    """Best-effort JPEG snapshot of the current frame into the stalls dir.
+
+    Never raises; returns the written path or None. Files are named
+    `stall_step{step:04d}_{event}.jpg` and pruned to the newest `keep` files.
+    """
+    if frame is None or not event:
+        return None
+    try:
+        safe_event = "".join(c for c in str(event) if c.isalnum() or c in "-_") or "stall"
+        directory = pathlib.Path(out_dir) if out_dir is not None else STALL_DIR
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"stall_step{max(0, int(step)):04d}_{safe_event}.jpg"
+        buf = io.BytesIO()
+        frame.convert("RGB").save(buf, format="JPEG", quality=85)
+        _atomic_write_bytes(path, buf.getvalue())
+        _prune_stall_snapshots(directory, keep)
+        return str(path)
+    except Exception:
+        return None
+
+
 def write_story_state(
     path: pathlib.Path | None,
     *,
@@ -487,7 +547,12 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
     deadline = time.monotonic() + max(0.1, float(args.max_minutes)) * 60.0
     stop_file = _resolve_stop_file(args)
     state_file = _resolve_state_file(args)
+    stall_dir = _resolve_stall_dir(args)
     game_pid = os.getpid()
+
+    def _snap(event: str) -> None:
+        # Best-effort evidence snapshot of the current frame (prev_im == latest capture).
+        save_stall_snapshot(prev_im, step=max(0, steps_run - 1), event=event, out_dir=stall_dir)
 
     prev_im: Image.Image | None = None
     stall_anchor_im: Image.Image | None = None
@@ -614,6 +679,7 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                 stall_streak = 0
                 action_taken = f"click_skip_and_confirm({cx},{cy}->{cfx},{cfy})"
                 last_action = action_taken
+                _snap("skip_click")
                 cli.note(action_taken, state=state, reason=f"score={info['skip']['score']}")
 
             elif state == "combat":
@@ -757,6 +823,7 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                         stall_anchor_im = im
                         if delta < STALL_DELTA_MIN and prev_im is not None:
                             stall_streak += 1
+                            _snap("stall")
                             mm_note = f"mm=none,delta={delta:.2f}"
                     elif last_action and last_action.startswith("unstuck_peel("):
                         stall_anchor_im = im
@@ -773,11 +840,13 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                                 peel_attempted_for_anchor = False
                             else:
                                 stall_streak += 1
+                                _snap("stall")
                             mm_note = f"mm={moved_px:.1f}px@{mm_resp:.2f}"
                         else:
                             unmoved_blind_streak += 1
                             if delta < STALL_DELTA_MIN or unmoved_blind_streak >= MINIMAP_BLIND_LIMIT:
                                 stall_streak += 1
+                                _snap("stall")
                             mm_note = f"mm=none({unmoved_blind_streak}),delta={delta:.2f}"
 
                     if stall_streak >= MAX_STALL_STREAK:
@@ -810,6 +879,7 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                         cli.note(action_taken, state=state)
                     elif stall_streak == PEEL_STALL_STREAK and not peel_attempted_for_anchor:
                         peel_attempted_for_anchor = True
+                        _snap(f"peel_{'R' if peel_dir > 0 else 'L'}")
                         cli.key_hold("s", hold_ms=700, post_ms=150)
                         nav_pc_bridge._turn_deg(cli, 90.0 * peel_dir, px_per_deg)
                         cli.key_hold("w+shift", hold_ms=900, post_ms=150)
@@ -855,6 +925,7 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                 # ui_or_dialogue
                 if delta < 1.2:
                     ui_stuck += 1
+                    _snap("ui_stuck")
                 else:
                     ui_stuck = 0
                 if ui_stuck >= MAX_UI_STUCK:
@@ -887,6 +958,10 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
         raise
     except Exception as exc:
         stop_reason = f"exception:{type(exc).__name__}:{str(exc)[:200]}"
+        try:
+            save_stall_snapshot(prev_im, step=max(0, steps_run - 1), event="exception", out_dir=stall_dir)
+        except Exception:
+            pass
         raise
     finally:
         if not args.dry_run:
@@ -941,6 +1016,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--state-file",
         default=None,
         help="Override HUD story_state.json path (default: next to the stop file, i.e. cache/pc_bridge/story_state.json; not written on --dry-run)",
+    )
+    ap.add_argument(
+        "--stall-dir",
+        default=None,
+        help="Override stall snapshot directory (default: cache/pc_bridge/stalls; not written on --dry-run)",
     )
     return ap
 

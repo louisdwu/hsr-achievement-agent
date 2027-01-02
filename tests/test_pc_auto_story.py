@@ -890,5 +890,115 @@ class TestPCAutoStoryStallTurnAndMapGoto(unittest.TestCase):
                 pas.run_loop(args, client=fake_near)
             self.assertEqual(tp_mock.call_count, 0)
 
+class TestPCAutoStoryStallSnapshots(unittest.TestCase):
+    @staticmethod
+    def _skip_state() -> dict:
+        return {
+            "state": "dialogue_skip",
+            "size": [1920, 1080],
+            "skip": {"found": True, "score": 0.83, "click_xy": [1458, 60]},
+            "confirm": {"found": False, "click_xy": [1162, 760]},
+        }
+
+    @staticmethod
+    def _ui_state() -> dict:
+        return {
+            "state": "ui_or_dialogue",
+            "size": [1920, 1080],
+            "combat": {"in_combat": False},
+        }
+
+    def test_save_writes_jpeg_and_prunes_to_keep(self):
+        with tempfile.TemporaryDirectory() as td:
+            out = pathlib.Path(td) / "stalls"
+            for s in range(5):
+                path = pas.save_stall_snapshot(
+                    Image.new("RGB", (64, 32), color=(s, s, s)),
+                    step=s,
+                    event="stall",
+                    out_dir=out,
+                    keep=3,
+                )
+                self.assertTrue(path)
+            files = sorted(p.name for p in out.glob("stall_step*.jpg"))
+            self.assertEqual(
+                files,
+                ["stall_step0002_stall.jpg", "stall_step0003_stall.jpg", "stall_step0004_stall.jpg"],
+            )
+            with Image.open(out / "stall_step0004_stall.jpg") as im:
+                self.assertEqual(im.size, (64, 32))
+                self.assertEqual(im.format, "JPEG")
+
+            # Same step + different events -> distinct files, prune keeps newest by mtime
+            pas.save_stall_snapshot(Image.new("RGB", (8, 8)), step=5, event="peel_R", out_dir=out, keep=3)
+            files2 = sorted(p.name for p in out.glob("stall_step*.jpg"))
+            self.assertIn("stall_step0005_peel_R.jpg", files2)
+            self.assertEqual(len(files2), 3)
+
+    def test_save_none_frame_and_unwritable_dir_is_best_effort(self):
+        self.assertIsNone(pas.save_stall_snapshot(None, step=1, event="stall", out_dir=pathlib.Path(tempfile.gettempdir()) / "unused"))
+        with tempfile.TemporaryDirectory() as td:
+            blocker = pathlib.Path(td) / "blocker"
+            blocker.write_text("not a dir", encoding="utf-8")
+            self.assertIsNone(pas.save_stall_snapshot(Image.new("RGB", (8, 8)), step=0, event="stall", out_dir=blocker))
+
+    def _run_args(self, td, max_steps: int):
+        td = pathlib.Path(td)
+        return types.SimpleNamespace(
+            max_steps=max_steps,
+            max_minutes=1.0,
+            interval_s=0.0,
+            no_skip=False,
+            no_focus=True,
+            dry_run=False,
+            stop_file=str(td / "last_stop.json"),
+        )
+
+    def test_run_loop_saves_skip_click_snapshots(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        fake.capture_pil_image.return_value = Image.new("RGB", (1920, 1080), color=(40, 40, 50))
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = pathlib.Path(td_raw)
+            with (
+                mock.patch.object(pas, "classify_pc_state", side_effect=[self._skip_state(), self._skip_state()]),
+                mock.patch.object(pas.time, "sleep"),
+                mock.patch.object(pas.time, "monotonic", side_effect=[0.0, 1.0, 2.0]),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(self._run_args(td, 2), client=fake)
+            self.assertEqual(rc, 0)
+            stalls = td / "stalls"
+            names = sorted(p.name for p in stalls.glob("stall_step*.jpg"))
+            self.assertEqual(names, ["stall_step0000_skip_click.jpg", "stall_step0001_skip_click.jpg"])
+            with Image.open(stalls / names[0]) as im:
+                self.assertEqual(im.size, (1920, 1080))
+
+    def test_exception_path_saves_last_good_frame(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        frame = Image.new("RGB", (1920, 1080), color=(90, 20, 20))
+        fake.capture_pil_image.side_effect = [frame, frame, RuntimeError("bridge dropped")]
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = pathlib.Path(td_raw)
+            with (
+                mock.patch.object(pas, "classify_pc_state", side_effect=[self._ui_state(), self._ui_state()]),
+                mock.patch.object(pas.time, "sleep"),
+                mock.patch.object(pas.time, "monotonic", side_effect=[0.0, 1.0, 2.0, 3.0]),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "bridge dropped"):
+                    pas.run_loop(self._run_args(td, 5), client=fake)
+            stalls = td / "stalls"
+            names = sorted(p.name for p in stalls.glob("stall_step*.jpg"))
+            # step1 ui_stuck increment (step0 delta is 999 -> reset) + exception snapshot of the last good frame
+            self.assertEqual(
+                names,
+                ["stall_step0001_exception.jpg", "stall_step0001_ui_stuck.jpg"],
+            )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
