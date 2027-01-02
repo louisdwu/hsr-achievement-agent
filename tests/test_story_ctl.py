@@ -578,8 +578,7 @@ class TestHudSchtasksSpawn(unittest.TestCase):
         self.assertIn("/ST", create_args)
         self.assertEqual(calls[1], ["schtasks", "/Run", "/TN", "StoryHUD"])
         tr_value = create_args[create_args.index("/TR") + 1]
-        self.assertTrue(tr_value.startswith('"') and tr_value.endswith('"'))
-        self.assertIn("story_hud.py", tr_value)
+        self.assertEqual(tr_value, '"python.exe" story_hud.py')
 
     def test_spawn_hud_via_schtasks_reports_run_failure(self):
         def run_fn(argv, **kwargs):
@@ -731,8 +730,7 @@ class TestResolveGuiPythonExecutable(unittest.TestCase):
         cmd = [r"D:\Documents\hsr-agent\.venv\Scripts\pythonw.exe", r"D:\Documents\hsr-agent\scripts\tools\story_hud.py"]
         args = ctl.build_hud_schtasks_args(cmd)
         tr_value = args[args.index("/TR") + 1]
-        self.assertIn("pythonw.exe", tr_value)
-        self.assertIn("story_hud.py", tr_value)
+        self.assertEqual(tr_value, f'"{cmd[0]}" {cmd[1]}')
         self.assertNotIn("python.exe", tr_value)
 
     def test_ensure_hud_running_uses_resolved_gui_python_for_schtasks_and_popen(self):

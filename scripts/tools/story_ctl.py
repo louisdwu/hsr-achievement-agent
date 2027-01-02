@@ -1013,8 +1013,17 @@ def resolve_gui_python_executable(
 
 
 def build_hud_schtasks_args(cmd: list[str], *, task_name: str = STORY_HUD_TASK_NAME) -> list[str]:
-    """schtasks /Create arguments for the interactive one-shot StoryHUD task."""
-    tr_value = f'"{subprocess.list2cmdline(cmd)}"'
+    """schtasks /Create arguments for the interactive one-shot StoryHUD task.
+
+    Quotes only the executable so Windows Task Scheduler splits <Command> and
+    <Arguments> properly instead of treating the entire command line as one
+    quoted executable path.
+    """
+    if not cmd:
+        raise ValueError("cmd must not be empty")
+    exe = f'"{cmd[0]}"'
+    rest = subprocess.list2cmdline(cmd[1:]) if len(cmd) > 1 else ""
+    tr_value = f"{exe} {rest}" if rest else exe
     return ["/Create", "/TN", task_name, "/TR", tr_value, "/SC", "ONCE", "/ST", "23:59", "/IT", "/F"]
 
 
