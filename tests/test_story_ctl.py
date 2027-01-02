@@ -312,5 +312,52 @@ class TestStoryCtlLifecycleAndNeutral(unittest.TestCase):
         fake_cli.neutral.assert_called_once()
 
 
+    def test_start_uses_breakaway_and_falls_back_to_wmi_on_oserror(self):
+        fake = mock.MagicMock()
+        fake.host = "127.0.0.1"
+        fake.port = 27191
+        fake.status.return_value = {
+            "ok": True,
+            "input_enabled": True,
+            "target": {"pid": 15224},
+            "details": {"width": 1920, "height": 1080},
+        }
+        proc = mock.MagicMock()
+        proc.pid = 43210
+        popen_ok = mock.MagicMock(return_value=proc)
+        with tempfile.TemporaryDirectory() as td:
+            pid_file = pathlib.Path(td) / "story_ctl.pid"
+            log_file = pathlib.Path(td) / "pc_auto_story.log"
+            with mock.patch.object(ctl.os, "name", "nt"):
+                res = ctl.start_auto_story(
+                    client=fake,
+                    pid_file=pid_file,
+                    log_file=log_file,
+                    process_lister=lambda: [],
+                    popen_fn=popen_ok,
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["pid"], 43210)
+            self.assertEqual(res["spawn_method"], "popen_breakaway")
+            flags = popen_ok.call_args.kwargs.get("creationflags", 0)
+            self.assertTrue(flags & 0x01000000)
+
+            popen_fail = mock.MagicMock(side_effect=PermissionError("job forbids breakaway"))
+            with (
+                mock.patch.object(ctl.os, "name", "nt"),
+                mock.patch.object(ctl, "_spawn_detached_via_wmi", return_value=54321) as wmi_mock,
+            ):
+                res_wmi = ctl.start_auto_story(
+                    client=fake,
+                    pid_file=pid_file,
+                    log_file=log_file,
+                    process_lister=lambda: [],
+                    popen_fn=popen_fail,
+                )
+            self.assertTrue(res_wmi["ok"])
+            self.assertEqual(res_wmi["pid"], 54321)
+            self.assertEqual(res_wmi["spawn_method"], "wmi_create")
+            wmi_mock.assert_called_once()
+
 if __name__ == "__main__":
     unittest.main()

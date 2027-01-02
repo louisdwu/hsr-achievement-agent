@@ -726,6 +726,38 @@ def send_neutral(
         return {"ok": False, "error": str(exc)}
 
 
+def _spawn_detached_via_wmi(cmd: list[str], *, log_path: pathlib.Path, cwd: pathlib.Path) -> int | None:
+    """Spawn a detached Windows process via WMI Win32_Process.Create to escape SSH Job Objects."""
+    if os.name != "nt":
+        return None
+    try:
+        cmd_line = subprocess.list2cmdline(cmd)
+        # Use cmd /c to redirect stdout/stderr into log_path and preserve HSR_BACKEND/PYTHONUTF8.
+        ps_cmd = (
+            f"cmd.exe /c set HSR_BACKEND=pc_bridge&& set PYTHONUTF8=1&& "
+            f"{cmd_line} >> \"{log_path}\" 2>&1"
+        )
+        ps_script = (
+            "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+            f"-Arguments @{{CommandLine='{ps_cmd.replace("'", "''")}'; CurrentDirectory='{str(cwd).replace("'", "''")}'}}; "
+            "if ($r.ReturnValue -eq 0 -and $r.ProcessId) { Write-Output $r.ProcessId }"
+        )
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10.0,
+        )
+        out = (res.stdout or "").strip().splitlines()
+        if res.returncode == 0 and out and out[-1].strip().isdigit():
+            return int(out[-1].strip())
+    except Exception:
+        return None
+    return None
+
+
 def start_auto_story(
     *,
     client: pcb.PCBridgeClient | None = None,
@@ -786,21 +818,42 @@ def start_auto_story(
         "env": env,
         "stdin": subprocess.DEVNULL,
     }
+    spawn_method = "popen"
+    proc_pid: int | None = None
     if os.name == "nt":
-        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
+        breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        base_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
             subprocess, "DETACHED_PROCESS", 0
         )
-        kwargs["creationflags"] = creationflags
+        kwargs["creationflags"] = base_flags | breakaway_flag
+        try:
+            with log_path.open("ab") as log_fp:
+                proc = popen_fn(cmd, stdout=log_fp, stderr=log_fp, **kwargs)
+            proc_pid = int(proc.pid)
+            spawn_method = "popen_breakaway"
+        except OSError:
+            # Current Job Object disallows CREATE_BREAKAWAY_FROM_JOB (e.g. non-interactive SSH).
+            # Fall back to WMI Win32_Process Create so the pure-TCP runner survives shell exit.
+            proc_pid = _spawn_detached_via_wmi(cmd, log_path=log_path, cwd=ROOT_DIR)
+            if proc_pid is not None:
+                spawn_method = "wmi_create"
+            else:
+                kwargs["creationflags"] = base_flags
+                with log_path.open("ab") as log_fp:
+                    proc = popen_fn(cmd, stdout=log_fp, stderr=log_fp, **kwargs)
+                proc_pid = int(proc.pid)
+                spawn_method = "popen_detached_fallback"
     else:
         kwargs["start_new_session"] = True
-
-    with log_path.open("ab") as log_fp:
-        proc = popen_fn(cmd, stdout=log_fp, stderr=log_fp, **kwargs)
+        with log_path.open("ab") as log_fp:
+            proc = popen_fn(cmd, stdout=log_fp, stderr=log_fp, **kwargs)
+        proc_pid = int(proc.pid)
 
     started_at = _now_iso()
     meta = {
         "ok": True,
-        "pid": proc.pid,
+        "pid": proc_pid,
+        "spawn_method": spawn_method,
         "started_at": started_at,
         "args": forward_args,
         "command": cmd,
