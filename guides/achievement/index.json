@@ -1,5 +1,18 @@
 [
   {
+    "id": "4044027",
+    "title": "雕刻灾难",
+    "series": "众秘探奇",
+    "series_id": "404",
+    "difficulty": "L1-简单",
+    "verified": true,
+    "hidden": true,
+    "automation": "nav",
+    "scripts": [],
+    "bvids": [],
+    "path": "404-众秘探奇/4044027.md"
+  },
+  {
     "id": "4045708",
     "title": "蛋糕不是个谎言",
     "series": "众秘探奇",
@@ -48,6 +61,236 @@
       "BV1K1UXzAEXA"
     ],
     "path": "404-众秘探奇/4045810.md"
+  },
+  {
+    "id": "4044305",
+    "title": "虫鸣秘闻：虹彩尽头",
+    "series": "众秘探奇",
+    "series_id": "404",
+    "difficulty": "L2-中等",
+    "verified": true,
+    "hidden": true,
+    "automation": "nav",
+    "scripts": [
+      "scripts/nav_ctrl.py"
+    ],
+    "bvids": [
+      "BV1aWjqzJEkN",
+      "BV1iqJizaECF",
+      "BV1h9jbzoEkR"
+    ],
+    "path": "404-众秘探奇/4044305.md"
+  },
+  {
+    "id": "4044310",
+    "title": "而知也无涯",
+    "series": "众秘探奇",
+    "series_id": "404",
+    "difficulty": "L2-中等",
+    "verified": true,
+    "hidden": true,
+    "automation": "nav",
+    "scripts": [
+      "scripts/nav_ctrl.py"
+    ],
+    "bvids": [
+      "BV1cyK5z3E6o",
+      "BV1qqJizaEFx",
+      "BV16Wc6ekEoP"
+    ],
+    "path": "404-众秘探奇/4044310.md"
+  },
+  {
+    "id": "4044603",
+    "title": "尤里卡！",
+    "series": "众秘探奇",
+    "series_id": "404",
+    "difficulty": "L2-中等",
+    "verified": true,
+    "hidden": true,
+    "automation": "nav",
+    "scripts": [
+      "scripts/nav_ctrl.py"
+    ],
+    "bvids": [
+      "BV1gfJQzeErg",
+      "BV1zyJ9zDE5h",
+      "BV137nxz8EwV"
+    ],
+    "path": "404-众秘探奇/4044603.md"
+  },
+  {
+    "id": "4044604",
+    "title": "散热不良",
+    "series": "众秘探奇",
+    "series_id": "404",
+    "difficulty": "L2-中等",
+    "verified": true,
+    "hidden": true,
+    "automation": "nav",
+    "scripts": [
+      "scripts/nav_ctrl.py"
+    ],
+    "bvids": [
+      "BV12ynpzVEZs",
+      "BV1Avnqz2EEG",
+      "BV13NnbzNE8X"
+    ],
+    "path": "404-众秘探奇/4044604.md"
+  },
+  {
+    "id": "4044609",
+    "title": "被偷走的流体力学",
+    "series": "众秘探奇",
+    "series_id": "404",
+    "difficulty": "L2-中等",
+    "verified": true,
+    "hidden": false,
+    "automation": "nav",
+    "scripts": [
+      "scripts/nav_ctrl.py"
+    ],
+    "bvids": [
+      "BV1NPnazYEAm",
+      "BV1Cnn7zsEWv",
+      "BV1iuJ9zyEGu"
+    ],
+    "path": "404-众秘探奇/4044609.md"
+  },
+  {
+    "id": "4044610",
+    "title": "存钱罐的自我修养",
+    "series": "众秘探奇",
+    "series_id": "404",
+    "difficulty": "L2-中等",
+    "verified": true,
+    "hidden": true,
+    "automation": "nav",
+    "scripts": [
+      "scripts/nav_ctrl.py"
+    ],
+    "bvids": [
+      "BV15jHVzvEWB",
+      "BV1jrnHz4EST",
+      "BV1JCJ9zHE6y"
+    ],
+    "path": "404-众秘探奇/4044610.md"
+  },
+  {
+    "id": "4044613",
+    "title": "记忆分类回收",
+    "series": "众秘探奇",
+    "series_id": "404",
+    "difficulty": "L2-中等",
+    "verified": true,
+    "hidden": true,
+    "automation": "hybrid",
+    "scripts": [
+      "scripts/nav_ctrl.py"
+    ],
+    "bvids": [
+      "BV1gfJQzeErg",
+      "BV1jrnHz4EST",
+      "BV137nxz8EwV"
+    ],
+    "path": "404-众秘探奇/4044613.md"
+  },
+  {
+    "id": "4044614",
+    "title": "猪！猪！猪！",
+    "series": "众秘探奇",
+    "series_id": "404",
+    "difficulty": "L2-中等",
+    "verified": true,
+    "hidden": true,
+    "automation": "hybrid",
+    "scripts": [
+      "scripts/nav_ctrl.py"
+    ],
+    "bvids": [
+      "BV1gfJQzeErg",
+      "BV1jrnHz4EST",
+      "BV137nxz8EwV"
+    ],
+    "path": "404-众秘探奇/4044614.md"
+  },
+  {
+    "id": "4044615",
+    "title": "虫鸣秘闻：四者之系",
+    "series": "众秘探奇",
+    "series_id": "404",
+    "difficulty": "L2-中等",
+    "verified": true,
+    "hidden": true,
+    "automation": "nav",
+    "scripts": [
+      "scripts/nav_ctrl.py"
+    ],
+    "bvids": [
+      "BV1gfJQzeErg",
+      "BV1zyJ9zDE5h",
+      "BV137nxz8EwV"
+    ],
+    "path": "404-众秘探奇/4044615.md"
+  },
+  {
+    "id": "4044616",
+    "title": "虫鸣秘闻：囹圄之悟",
+    "series": "众秘探奇",
+    "series_id": "404",
+    "difficulty": "L2-中等",
+    "verified": true,
+    "hidden": true,
+    "automation": "nav",
+    "scripts": [
+      "scripts/nav_ctrl.py"
+    ],
+    "bvids": [
+      "BV1z9nnzbE5H",
+      "BV1fp16BZE8L",
+      "BV19QJQzME4m"
+    ],
+    "path": "404-众秘探奇/4044616.md"
+  },
+  {
+    "id": "4044703",
+    "title": "虫鸣秘闻：洞穴寓言",
+    "series": "众秘探奇",
+    "series_id": "404",
+    "difficulty": "L2-中等",
+    "verified": true,
+    "hidden": true,
+    "automation": "nav",
+    "scripts": [
+      "scripts/nav_ctrl.py",
+      "scripts/observe.py"
+    ],
+    "bvids": [
+      "BV11yCcBWEWa",
+      "BV1tT2ABMEQw",
+      "BV14P2gBWEqd"
+    ],
+    "path": "404-众秘探奇/4044703.md"
+  },
+  {
+    "id": "4044709",
+    "title": "诡计、时光和种子",
+    "series": "众秘探奇",
+    "series_id": "404",
+    "difficulty": "L2-中等",
+    "verified": true,
+    "hidden": false,
+    "automation": "nav",
+    "scripts": [
+      "scripts/nav_ctrl.py",
+      "scripts/observe.py"
+    ],
+    "bvids": [
+      "BV1d21WBMENs",
+      "BV1tM2ABqEfQ",
+      "BV1432ABvEnq"
+    ],
+    "path": "404-众秘探奇/4044709.md"
   },
   {
     "id": "4045712",
@@ -180,6 +423,25 @@
     "path": "404-众秘探奇/4043402.md"
   },
   {
+    "id": "4044716",
+    "title": "木马纪",
+    "series": "众秘探奇",
+    "series_id": "404",
+    "difficulty": "L3-困难",
+    "verified": true,
+    "hidden": true,
+    "automation": "nav",
+    "scripts": [
+      "scripts/nav_ctrl.py"
+    ],
+    "bvids": [
+      "BV1Zc1xBmEnU",
+      "BV1Gg1xBrE92",
+      "BV1Sc2gBxEGq"
+    ],
+    "path": "404-众秘探奇/4044716.md"
+  },
+  {
     "id": "4045203",
     "title": "塔上钢琴师",
     "series": "众秘探奇",
@@ -291,6 +553,26 @@
       "BV1kuCkzEEj6"
     ],
     "path": "404-众秘探奇/4045719.md"
+  },
+  {
+    "id": "4044707",
+    "title": "火之墓志铭",
+    "series": "众秘探奇",
+    "series_id": "404",
+    "difficulty": "L4-特殊受限",
+    "verified": true,
+    "hidden": false,
+    "automation": "nav",
+    "scripts": [
+      "scripts/nav_ctrl.py",
+      "scripts/observe.py"
+    ],
+    "bvids": [
+      "BV1qn1pBTEuB",
+      "BV1pc18BPEDi",
+      "BV1UK2cBcEjF"
+    ],
+    "path": "404-众秘探奇/4044707.md"
   },
   {
     "id": "4052911",
@@ -1183,7 +1465,7 @@
     "series": "与你同行的回忆",
     "series_id": "405",
     "difficulty": "L2-中等",
-    "verified": false,
+    "verified": true,
     "hidden": false,
     "automation": "hybrid",
     "scripts": [
@@ -1541,7 +1823,7 @@
     "series": "战意奔涌",
     "series_id": "407",
     "difficulty": "L1-简单",
-    "verified": false,
+    "verified": true,
     "hidden": false,
     "automation": "nav",
     "scripts": [],
@@ -1609,7 +1891,7 @@
     "series": "战意奔涌",
     "series_id": "407",
     "difficulty": "L2-中等",
-    "verified": false,
+    "verified": true,
     "hidden": false,
     "automation": "combat",
     "scripts": [
@@ -1760,7 +2042,9 @@
     "bvids": [
       "BV1B3osB3EXq",
       "BV1YyoxBqEtk",
-      "BV1kp5k6tEEc"
+      "BV1kp5k6tEEc",
+      "BV16LRjBUEXs",
+      "BV1WkomBEESt"
     ],
     "path": "407-战意奔涌/4075208.md"
   },
@@ -1809,11 +2093,15 @@
     "series": "战意奔涌",
     "series_id": "407",
     "difficulty": "L2-中等",
-    "verified": false,
+    "verified": true,
     "hidden": false,
     "automation": "combat",
     "scripts": [],
-    "bvids": [],
+    "bvids": [
+      "BV1nhsH6ZE2G",
+      "BV1cyWy6sEfy",
+      "BV1L3Wh6zEwe"
+    ],
     "path": "407-战意奔涌/4075707.md"
   },
   {
@@ -1899,7 +2187,9 @@
     "bvids": [
       "BV1LF5c6AE1h",
       "BV16mVZ6YEEf",
-      "BV1467R6LEDz"
+      "BV1467R6LEDz",
+      "BV1S2Vo65EzE",
+      "BV1GMN36NE2S"
     ],
     "path": "407-战意奔涌/4075303.md"
   },
@@ -2109,7 +2399,11 @@
     "scripts": [
       "scripts/tools/su_room_runner.py"
     ],
-    "bvids": [],
+    "bvids": [
+      "BV1wj411i7WY",
+      "BV1iw411i7cv",
+      "BV1VH4y1S7oR"
+    ],
     "path": "409-果壳中的宇宙/4092601.md"
   },
   {
@@ -2133,13 +2427,15 @@
     "series": "果壳中的宇宙",
     "series_id": "409",
     "difficulty": "L3-困难",
-    "verified": false,
+    "verified": true,
     "hidden": true,
     "automation": "script",
     "scripts": [
       "scripts/tools/su_room_runner.py"
     ],
-    "bvids": [],
+    "bvids": [
+      "BV1Hu411A7j6"
+    ],
     "path": "409-果壳中的宇宙/4092605.md"
   },
   {
@@ -2148,7 +2444,7 @@
     "series": "果壳中的宇宙",
     "series_id": "409",
     "difficulty": "L3-困难",
-    "verified": false,
+    "verified": true,
     "hidden": true,
     "automation": "script",
     "scripts": [
@@ -2178,13 +2474,16 @@
     "series": "果壳中的宇宙",
     "series_id": "409",
     "difficulty": "L3-困难",
-    "verified": false,
+    "verified": true,
     "hidden": true,
     "automation": "script",
     "scripts": [
       "scripts/tools/su_room_runner.py"
     ],
-    "bvids": [],
+    "bvids": [
+      "BV1P94y1p7jQ",
+      "BV1DN411H7mN"
+    ],
     "path": "409-果壳中的宇宙/4092608.md"
   },
   {
@@ -2199,7 +2498,9 @@
     "scripts": [
       "scripts/tools/su_room_runner.py"
     ],
-    "bvids": [],
+    "bvids": [
+      "BV13h4y1v7Y4"
+    ],
     "path": "409-果壳中的宇宙/4092617.md"
   },
   {
@@ -2387,13 +2688,15 @@
     "series": "果壳中的宇宙",
     "series_id": "409",
     "difficulty": "L4-特殊受限",
-    "verified": false,
+    "verified": true,
     "hidden": true,
     "automation": "script",
     "scripts": [
       "scripts/tools/su_room_runner.py"
     ],
-    "bvids": [],
+    "bvids": [
+      "BV1Ck4y1F7cC"
+    ],
     "path": "409-果壳中的宇宙/4092603.md"
   },
   {
@@ -2423,7 +2726,9 @@
     "scripts": [
       "scripts/tools/su_room_runner.py"
     ],
-    "bvids": [],
+    "bvids": [
+      "BV13h4y1v7Y4"
+    ],
     "path": "409-果壳中的宇宙/4092619.md"
   },
   {
@@ -2440,5 +2745,24 @@
     ],
     "bvids": [],
     "path": "409-果壳中的宇宙/4092620.md"
+  },
+  {
+    "id": "4092801",
+    "title": "纯美的自助",
+    "series": "果壳中的宇宙",
+    "series_id": "409",
+    "difficulty": "L4-特殊受限",
+    "verified": false,
+    "hidden": true,
+    "automation": "script",
+    "scripts": [
+      "scripts/tools/su_room_runner.py"
+    ],
+    "bvids": [
+      "BV15H4y1y7yS",
+      "BV1Ke411o7bs",
+      "BV1qw411b7a7"
+    ],
+    "path": "409-果壳中的宇宙/4092801.md"
   }
 ]

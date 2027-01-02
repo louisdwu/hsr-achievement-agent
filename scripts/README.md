@@ -90,11 +90,18 @@
 ### 7. `hsr_ctrl.ps1`（兜底：PowerShell Win32 键鼠控制）
 - 内置 `SetProcessDPIAware()` 与前台窗口保护锁，作为纯 PowerShell 兜底方案保留。
 
-### 8. `sync_achievements.mjs`（个人成就同步 / 导入与难度分级匹配）
-- **依赖**：Node.js 20+（零 npm 包，原生 `fetch`）。
-- **功能**：通过米游社网页 Cookie 拉取全量成就（强制 `show_hide=true&need_all=true`）或导入第三方 JSON，自动扫描 `guides/achievement/<官方系列目录>/<成就ID>.md`，输出按难度分级（`L1-简单 → L4-特殊受限`）排序的 `progress/unfinished-matched.md`，并可在首次冷启动时用 `--init-status` 初始化空白 `progress/status.md`。
+### 8. `sync_achievements.mjs` + `mys_login.mjs`（米游社 App 扫码自动续期 + 个人成就同步与分级匹配）
+- **依赖**：Node.js 20+（零 npm 包，原生 `fetch` + 100% 本地离线 QR 生成）。
+- **功能**：
+  - `mys_login.mjs`：通过米游社 App 扫码获取长效 `stoken`（保存至 gitignored 的 `mys-stoken.json`），并支持 `--refresh` 静默换取新鲜 `cookie_token` + `ltoken`（同步写入 `mys-cookie.txt` 及 `config.local.json` 中 `external_tracker_dir/data/cookie.txt`）；
+  - `sync_achievements.mjs`：通过米游社 Cookie 拉取全量成就（强制 `show_hide=true&need_all=true`）或导入第三方 JSON；若 Cookie 过期且本地存在 `mys-stoken.json`，**自动无感续期后重试**。自动扫描 `guides/achievement/<官方系列目录>/<成就ID>.md`，输出按难度分级（`L1-简单 → L4-特殊受限`）排序的 `progress/unfinished-matched.md`，并可在首次冷启动时用 `--init-status` 初始化空白 `progress/status.md`。
 - **用法**：
   ```powershell
+  # 首次（或数月后 stoken 过期时）：弹出本地高清二维码，用米游社 App 扫一次即可
+  node scripts/mys_login.mjs
+
+  # 后续日常同步：无需再传 --cookie，Cookie 过期时自动用 stoken 无感续期
+  node scripts/sync_achievements.mjs
   node scripts/sync_achievements.mjs --cookie path\to\mys-cookie.txt --init-status
   node scripts/sync_achievements.mjs --from-json path\to\exported.json --init-status
   node scripts/sync_achievements.mjs --scan-guides-only
@@ -130,20 +137,22 @@
 | `slowmo_recorder.py` | 高帧率 ROI 录制与慢动作逐帧回放器，用于分析高速反应类小游戏 |
 | `bird_pilot.py` | **3D 机巧鸟「50ms `F` 提示急刹」精密飞控**：封装水平/升降飞行（`climb`/`descend`/`fly_until_f`）+ 20Hz `F` 提示检测与可选 OCR 过滤，出现 `[F]` 50ms 内松键锁死悬停，专克 `4053417` / `4043402` / `4053517` 三连机巧鸟成就 |
 | `minimap_planner.py` | **（实验性）小地图实时局部 A\* 寻路与宝箱检测器**：零离线地图资产，直接从左上角小地图提取白墙轮廓与当前平层深灰可通行区域，支持实测标定的大黑塔宝箱图标检测 + `▲`/`▼` 同层/异层判定、大地图全图宝箱检测 `detect_map_chests()`、中轴优先 A\* 避障规划与 4 联可视化诊断图 |
-| `chest_hunter.py` | **（实验性）本地零 LLM 闭环 3D 寻箱执行器**：集成 `scan-map`（`M` 大地图中/北/南三视角全扫 + OCR `x/y` 计数 + 亮箱坐标标注）、`radar`（`E` 秘技刷新 + 同层/异层诊断）、`chase`（基于 `minimap_planner` 局部 A\* + `nav_ctrl` `100ms` `[F]` 急刹自动连开同层 3D 宝箱，遇异层/门锁/2-Strike 自动留图交回 LLM）与 `capture-icon`（一键截取小地图宝箱模板） |
+| `chest_hunter.py` | 常规计数未识别时，复核「导航」「规则说明」「返回」并读取室内立体地图左上角的战利品分数。可用 `scan-map --offline-image <截图路径>` 离线验证。 **（实验性）本地零 LLM 闭环 3D 寻箱执行器**：集成 `scan-map`（`M` 大地图中/北/南三视角全扫 + OCR `x/y` 计数 + 亮箱坐标标注）、`radar`（`E` 秘技刷新 + 同层/异层诊断）、`chase`（基于 `minimap_planner` 局部 A\* + `nav_ctrl` `100ms` `[F]` 急刹自动连开同层 3D 宝箱，遇异层/门锁/2-Strike 自动留图交回 LLM）与 `capture-icon`（一键截取小地图宝箱模板） |
 
 ---
 
-## 三、单成就与小游戏专项脚本（`scripts/tasks/`，22 个）
+## 三、单成就与小游戏专项脚本（`scripts/tasks/`，24 个）
 
 | 脚本 | 目标玩法 / 成就 |
 | --- | --- |
+| `roaring_coffin_run.py` | 咆哮灵柩（`4073405 科学怪狗`）低延迟手操控场脚本（含卡槽 Y 抬升行动位检测 + `辅助` OCR 识别非攻击战技） |
 | `bangboo_td.py` | V4.8「『嗯呢』乐园交响！」无尽模式本地高速拖拽控制器（严格卡牌冷却亮度判定 + 5×9 透视网格校准，支持 `power999` / `tactical20` / `army12` / `ops`，用于 `4055803 邦布电力公司`、`4055802 真邦布无双`、`4055804 十二邦布军`） |
 | `hanu_wars_auto.py` | 40–60Hz 透视灭点 1D 闭环自动射击 + 折纸小鸟双模禁射盾 + OCR 结算自动重拍/推关脚本（纯视觉 `A`/`D`+左键+右键钟表时间，专克 `4043216 第几滴血？` 哈努战线 1–15 关完美通关） |
 | `aha_3clones_refresh.py` | 零 Token 原地 `F1` 锋芒崭露试用关循环刷图监测器（自动检测 `[F] 旁听` 触发即停，用于 `4055701 我与你与我周旋久` 等概率刷出彩蛋） |
 | `circus_cards.py` | 点星船魔术室 2D 猜牌台超困难模式自动左扫拉杆脚本（含 2D `[F]` 高度检测与弹窗判定，用于 `4045719 别眨眼，会错过奇迹`） |
-| `cw_reroll_hunt.py` | 货币战争 · 超频博弈 A0 本地 RapidOCR 状态机自动刷首领阵营脚本（零大模型开销，支持按卡位筛选 `金筹博弈资本` / `邪愿莲华主` / `绘师家族产业`，用于 `4073012` / `4075208` / `4075303`） |
-| `cw_boss_guard.py` | 货币战争 Boss 4fps 本地盯屏守卫（一阶段血量低于阈值或出现 `豪赌`/`幸福傀儡`/`怨火灼身` 时 200ms 内瞬时关自动战斗 + 可选切 1 倍速交还手操，杜绝超时） |
+| `cw_reroll_hunt.py` | 货币战争 · 超频博弈 A0 本地 RapidOCR 状态机自动刷首领阵营脚本（零大模型开销，支持 `--cards` + `--card3-keywords` 分卡位筛选 `金筹博弈资本` / `不死者联盟`（邪愿莲华主） / `绘师家族产业`（无量塔绘世）及结算页自动续跑，用于 `4073012` / `4075208` / `4075303`） |
+| `cw_boss_guard.py` | 货币战争 Boss 4fps 本地盯屏守卫（一阶段血量低于阈值或出现 `豪赌`/`幸福傀儡`/`怨火灼身` 时 200ms 内瞬时关自动战斗 + 可选切 1 倍速交还手操，支持 `--auto-esc` 自动连按暂停防超时结算） |
+| `laugh_step.py` | 历战余响「贪欢的月亮」（`4075707`）安全单步手操器（禁按 `V` 自动与大招键，按行动数/阶段变化安全停驻） |
 | `credits_jump_pid.py` | 30fps 双墙无限跳全高帘幕扫荡脚本（在右侧开放走廊执行错位双墙全高往返扫荡 + 实时成就弹窗监测，专克 `4045703 全明星阵容解锁`） |
 | `blade_loop.py` / `blade_calyx_6ult.py` | `千冶·刃` 支援战斗成就（`4075302` / `4075305`）高速手动循环 |
 | `catcake_breed_auto.py` / `catcake_breed_bag.py` | 生命烘焙箱猫糕自动培育（`4052914 午夜的孩子` 垃圾糕，静态模板位于 `assets/templates/bag_tpl.png`） |

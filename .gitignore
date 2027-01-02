@@ -14,6 +14,7 @@ config.local.json
 profile.local.json
 .env
 *cookie*.txt
+*stoken*.json
 .privacy-patterns
 
 # Python & OS artifacts

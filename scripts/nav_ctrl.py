@@ -347,15 +347,19 @@ def drag_mouse(x1: int, y1: int, x2: int, y2: int, dur_ms: int = 500, ref_coords
     else:
         ix1, iy1, ix2, iy2 = int(x1), int(y1), int(x2), int(y2)
     user32.SetCursorPos(ix1, iy1)
-    time.sleep(0.08)
+    time.sleep(0.03)
+    user32.mouse_event(MOUSEEVENTF_MOVE, 1, 0, 0, 0)
+    time.sleep(0.03)
+    user32.SetCursorPos(ix1, iy1)
+    time.sleep(0.10)
     user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
     try:
         if ix1 == ix2 and iy1 == iy2:
             time.sleep(max(0.05, dur_ms / 1000.0))
         else:
-            time.sleep(0.12)
+            time.sleep(0.08)
             steps = max(20, dur_ms // 16)
-            sleep_s = max(0.015, (dur_ms / 1000.0) / steps)
+            sleep_s = max(0.012, (dur_ms / 1000.0) / steps)
             prev_x, prev_y = ix1, iy1
             for i in range(1, steps + 1):
                 ui_coords.check_kill_switch(check_corner=False)
@@ -367,6 +371,7 @@ def drag_mouse(x1: int, y1: int, x2: int, y2: int, dur_ms: int = 500, ref_coords
                 user32.SetCursorPos(x, y)
                 prev_x, prev_y = x, y
                 time.sleep(sleep_s)
+            user32.SetCursorPos(ix2, iy2)
             time.sleep(0.12)
     finally:
         user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)

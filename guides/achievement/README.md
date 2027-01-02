@@ -2,38 +2,51 @@
 
 本目录采用 **「按星铁官方成就大类分文件夹 + 一成就一 Markdown 卡片 + 难度分级 + 实机验证状态 + 脚本直链」** 结构，完全无状态（不含个人账号完成勾选），方便 AI 按成就 ID 精准读取与社区多人零冲突共建。
 
-- **实机验证覆盖**：✅ 实机验证通关 **106** 条 / 🟡 仅视频核对·待实机验证 **35** 条（共 **141** 条，其中 **61** 条已挂载自动化脚本）
+- **实机验证覆盖**：✅ 实机验证通关 **129** 条 / 🟡 仅视频核对·待实机验证 **28** 条（共 **157** 条，其中 **76** 条已挂载自动化脚本）
 
 ## 难度分级标准
 
 | 分级 | 数量 | 含义与执行建议 |
 | --- | :---: | --- |
-| `L1-简单` | **47** | 单点直达、纯对话、一键演奏或常规 0 体力速通（1–3 分钟稳拿） |
-| `L2-中等` | **45** | 多点跑图、多楼层解谜、特定配队控伤、0 体力支援战斗或常规小游戏 |
-| `L3-困难` | **34** | 高精度小游戏、2D 实时跳跳乐、3D 机巧鸟、高难多阶段控伤或模拟宇宙长局规划（推荐配合 `scripts/tools/` 与 `scripts/tasks/`） |
-| `L4-特殊受限` | **15** | 现实跨日刷新、极低概率 RNG、非 0 体力常驻入口或需好友实时互动 |
+| `L1-简单` | **48** | 单点直达、纯对话、一键演奏或常规 0 体力速通（1–3 分钟稳拿） |
+| `L2-中等` | **57** | 多点跑图、多楼层解谜、特定配队控伤、0 体力支援战斗或常规小游戏 |
+| `L3-困难` | **35** | 高精度小游戏、2D 实时跳跳乐、3D 机巧鸟、高难多阶段控伤或模拟宇宙长局规划（推荐配合 `scripts/tools/` 与 `scripts/tasks/`） |
+| `L4-特殊受限` | **17** | 现实跨日刷新、极低概率 RNG、非 0 体力常驻入口或需好友实时互动 |
 
-## 官方大类目录总览（共 **141** 条独立成就卡片）
+## 官方大类目录总览（共 **157** 条独立成就卡片）
 
 | 官方系列目录 | 卡片数 | 实机验证（已通 / 待验） | 通用规划 | 难度分布（L1 / L2 / L3 / L4） |
 | --- | :---: | :---: | --- | :---: |
-| `404-众秘探奇/` | **16** | ✅ 11 / 🟡 5 | [_overview.md](404-众秘探奇/_overview.md) | 3 / 5 / 8 / 0 |
-| `405-与你同行的回忆/` | **66** | ✅ 55 / 🟡 11 | — | 35 / 18 / 6 / 7 |
-| `407-战意奔涌/` | **26** | ✅ 20 / 🟡 6 | [_overview.md](407-战意奔涌/_overview.md) | 8 / 14 / 2 / 2 |
+| `404-众秘探奇/` | **31** | ✅ 26 / 🟡 5 | [_overview.md](404-众秘探奇/_overview.md) | 4 / 17 / 9 / 1 |
+| `405-与你同行的回忆/` | **66** | ✅ 56 / 🟡 10 | — | 35 / 18 / 6 / 7 |
+| `407-战意奔涌/` | **26** | ✅ 23 / 🟡 3 | [_overview.md](407-战意奔涌/_overview.md) | 8 / 14 / 2 / 2 |
 | `408-瞬息欢愉/` | **4** | ✅ 3 / 🟡 1 | — | 1 / 1 / 0 / 2 |
-| `409-果壳中的宇宙/` | **29** | ✅ 17 / 🟡 12 | [_overview.md](409-果壳中的宇宙/_overview.md) | 0 / 7 / 18 / 4 |
+| `409-果壳中的宇宙/` | **30** | ✅ 21 / 🟡 9 | [_overview.md](409-果壳中的宇宙/_overview.md) | 0 / 7 / 18 / 5 |
 
 > 机器可读全量索引见 [index.json](index.json)；新增/修改卡片后请运行 `python scripts/validate_guides.py --rebuild-index` 自动校验并同步索引与本页（新卡片模板见 [templates/guide-card.md](../../templates/guide-card.md)）。
 
 ---
 
-## 404-众秘探奇（16 条）
+## 404-众秘探奇（31 条）
 
 | ID | 成就名 | 难度 | 验证 | 隐藏 | 自动化 | 关联脚本 | 卡片 |
 | --- | --- | :---: | :---: | :---: | :---: | --- | --- |
+| `4044027` | 雕刻灾难 | `L1-简单` | ✅ 已验证 | 🔒 | `nav` | — | [4044027.md](404-众秘探奇/4044027.md) |
 | `4045708` | 蛋糕不是个谎言 | `L1-简单` | ✅ 已验证 | 公开 | `script` | — | [4045708.md](404-众秘探奇/4045708.md) |
 | `4045802` | 一双慧眼，明察秋毫 | `L1-简单` | ✅ 已验证 | 🔒 | `nav` | — | [4045802.md](404-众秘探奇/4045802.md) |
 | `4045810` | 对得起青春 | `L1-简单` | ✅ 已验证 | 🔒 | `nav` | — | [4045810.md](404-众秘探奇/4045810.md) |
+| `4044305` | 虫鸣秘闻：虹彩尽头 | `L2-中等` | ✅ 已验证 | 🔒 | `nav` | [`nav_ctrl.py`](../../scripts/nav_ctrl.py) | [4044305.md](404-众秘探奇/4044305.md) |
+| `4044310` | 而知也无涯 | `L2-中等` | ✅ 已验证 | 🔒 | `nav` | [`nav_ctrl.py`](../../scripts/nav_ctrl.py) | [4044310.md](404-众秘探奇/4044310.md) |
+| `4044603` | 尤里卡！ | `L2-中等` | ✅ 已验证 | 🔒 | `nav` | [`nav_ctrl.py`](../../scripts/nav_ctrl.py) | [4044603.md](404-众秘探奇/4044603.md) |
+| `4044604` | 散热不良 | `L2-中等` | ✅ 已验证 | 🔒 | `nav` | [`nav_ctrl.py`](../../scripts/nav_ctrl.py) | [4044604.md](404-众秘探奇/4044604.md) |
+| `4044609` | 被偷走的流体力学 | `L2-中等` | ✅ 已验证 | 公开 | `nav` | [`nav_ctrl.py`](../../scripts/nav_ctrl.py) | [4044609.md](404-众秘探奇/4044609.md) |
+| `4044610` | 存钱罐的自我修养 | `L2-中等` | ✅ 已验证 | 🔒 | `nav` | [`nav_ctrl.py`](../../scripts/nav_ctrl.py) | [4044610.md](404-众秘探奇/4044610.md) |
+| `4044613` | 记忆分类回收 | `L2-中等` | ✅ 已验证 | 🔒 | `hybrid` | [`nav_ctrl.py`](../../scripts/nav_ctrl.py) | [4044613.md](404-众秘探奇/4044613.md) |
+| `4044614` | 猪！猪！猪！ | `L2-中等` | ✅ 已验证 | 🔒 | `hybrid` | [`nav_ctrl.py`](../../scripts/nav_ctrl.py) | [4044614.md](404-众秘探奇/4044614.md) |
+| `4044615` | 虫鸣秘闻：四者之系 | `L2-中等` | ✅ 已验证 | 🔒 | `nav` | [`nav_ctrl.py`](../../scripts/nav_ctrl.py) | [4044615.md](404-众秘探奇/4044615.md) |
+| `4044616` | 虫鸣秘闻：囹圄之悟 | `L2-中等` | ✅ 已验证 | 🔒 | `nav` | [`nav_ctrl.py`](../../scripts/nav_ctrl.py) | [4044616.md](404-众秘探奇/4044616.md) |
+| `4044703` | 虫鸣秘闻：洞穴寓言 | `L2-中等` | ✅ 已验证 | 🔒 | `nav` | [`nav_ctrl.py`](../../scripts/nav_ctrl.py) / [`observe.py`](../../scripts/observe.py) | [4044703.md](404-众秘探奇/4044703.md) |
+| `4044709` | 诡计、时光和种子 | `L2-中等` | ✅ 已验证 | 公开 | `nav` | [`nav_ctrl.py`](../../scripts/nav_ctrl.py) / [`observe.py`](../../scripts/observe.py) | [4044709.md](404-众秘探奇/4044709.md) |
 | `4045712` | 乐园变奏：青蛙王子 | `L2-中等` | ✅ 已验证 | 公开 | `hybrid` | [`jump2d_step.py`](../../scripts/tools/jump2d_step.py) | [4045712.md](404-众秘探奇/4045712.md) |
 | `4045713` | 乐园变奏：兔子洞 | `L2-中等` | ✅ 已验证 | 公开 | `hybrid` | [`jump2d_step.py`](../../scripts/tools/jump2d_step.py) | [4045713.md](404-众秘探奇/4045713.md) |
 | `4045714` | 献给肮脏与美丽的合唱 | `L2-中等` | ✅ 已验证 | 公开 | `nav` | — | [4045714.md](404-众秘探奇/4045714.md) |
@@ -41,12 +54,14 @@
 | `4045809` | 我能看见X光 | `L2-中等` | ✅ 已验证 | 🔒 | `hybrid` | [`bili_clip_frames.py`](../../scripts/tools/bili_clip_frames.py) | [4045809.md](404-众秘探奇/4045809.md) |
 | `4043216` | 第几滴血？ | `L3-困难` | 🟡 待实机 | 🔒 | `script` | [`hanu_wars_auto.py`](../../scripts/tasks/hanu_wars_auto.py) | [4043216.md](404-众秘探奇/4043216.md) |
 | `4043402` | 隐秘的角落 | `L3-困难` | ✅ 已验证 | 公开 | `script` | [`bird_pilot.py`](../../scripts/tools/bird_pilot.py) | [4043402.md](404-众秘探奇/4043402.md) |
+| `4044716` | 木马纪 | `L3-困难` | ✅ 已验证 | 🔒 | `nav` | [`nav_ctrl.py`](../../scripts/nav_ctrl.py) | [4044716.md](404-众秘探奇/4044716.md) |
 | `4045203` | 塔上钢琴师 | `L3-困难` | 🟡 待实机 | 公开 | `hybrid` | [`jump2d_step.py`](../../scripts/tools/jump2d_step.py) | [4045203.md](404-众秘探奇/4045203.md) |
 | `4045212` | 夺岛奇兵 | `L3-困难` | 🟡 待实机 | 公开 | `hybrid` | [`jump2d_step.py`](../../scripts/tools/jump2d_step.py) | [4045212.md](404-众秘探奇/4045212.md) |
 | `4045701` | 金色传说的崇高客体 | `L3-困难` | 🟡 待实机 | 公开 | `script` | [`rabbit_starship.py`](../../scripts/tasks/rabbit_starship.py) | [4045701.md](404-众秘探奇/4045701.md) |
 | `4045702` | 幻想尘灵传 | `L3-困难` | ✅ 已验证 | 公开 | `hybrid` | — | [4045702.md](404-众秘探奇/4045702.md) |
 | `4045703` | 全明星阵容解锁 | `L3-困难` | 🟡 待实机 | 公开 | `script` | [`credits_jump_pid.py`](../../scripts/tasks/credits_jump_pid.py) / [`credits_helper.py`](../../scripts/tasks/credits_helper.py) | [4045703.md](404-众秘探奇/4045703.md) |
 | `4045719` | 别眨眼，会错过奇迹 | `L3-困难` | ✅ 已验证 | 公开 | `script` | [`circus_cards.py`](../../scripts/tasks/circus_cards.py) / [`slowmo_recorder.py`](../../scripts/tools/slowmo_recorder.py) | [4045719.md](404-众秘探奇/4045719.md) |
+| `4044707` | 火之墓志铭 | `L4-特殊受限` | ✅ 已验证 | 公开 | `nav` | [`nav_ctrl.py`](../../scripts/nav_ctrl.py) / [`observe.py`](../../scripts/observe.py) | [4044707.md](404-众秘探奇/4044707.md) |
 
 ## 405-与你同行的回忆（66 条）
 
@@ -104,7 +119,7 @@
 | `4055702` | 幽灵定格 | `L2-中等` | ✅ 已验证 | 公开 | `hybrid` | [`jump2d_step.py`](../../scripts/tools/jump2d_step.py) | [4055702.md](405-与你同行的回忆/4055702.md) |
 | `4055713` | 落跑甜心 | `L2-中等` | ✅ 已验证 | 公开 | `hybrid` | — | [4055713.md](405-与你同行的回忆/4055713.md) |
 | `4055802` | 真邦布无双 | `L2-中等` | ✅ 已验证 | 公开 | `hybrid` | [`bangboo_td.py`](../../scripts/tasks/bangboo_td.py) | [4055802.md](405-与你同行的回忆/4055802.md) |
-| `4055804` | 十二邦布军 | `L2-中等` | 🟡 待实机 | 公开 | `hybrid` | [`bangboo_td.py`](../../scripts/tasks/bangboo_td.py) | [4055804.md](405-与你同行的回忆/4055804.md) |
+| `4055804` | 十二邦布军 | `L2-中等` | ✅ 已验证 | 公开 | `hybrid` | [`bangboo_td.py`](../../scripts/tasks/bangboo_td.py) | [4055804.md](405-与你同行的回忆/4055804.md) |
 | `4053208` | 哈努工会的诞生 | `L3-困难` | 🟡 待实机 | 🔒 | `manual` | — | [4053208.md](405-与你同行的回忆/4053208.md) |
 | `4053417` | 囚室巡访 | `L3-困难` | ✅ 已验证 | 🔒 | `script` | [`bird_pilot.py`](../../scripts/tools/bird_pilot.py) | [4053417.md](405-与你同行的回忆/4053417.md) |
 | `4053517` | 行于黑暗，侍奉光明 | `L3-困难` | ✅ 已验证 | 🔒 | `script` | [`bird_pilot.py`](../../scripts/tools/bird_pilot.py) | [4053517.md](405-与你同行的回忆/4053517.md) |
@@ -129,11 +144,11 @@
 | `4072905` | 聆听是最好的陪伴 | `L1-简单` | ✅ 已验证 | 公开 | `combat` | — | [4072905.md](407-战意奔涌/4072905.md) |
 | `4072906` | 舌战群儒 | `L1-简单` | ✅ 已验证 | 🔒 | `nav` | — | [4072906.md](407-战意奔涌/4072906.md) |
 | `4075703` | 三令吾神 | `L1-简单` | ✅ 已验证 | 公开 | `combat` | — | [4075703.md](407-战意奔涌/4075703.md) |
-| `4075704` | 阿哈对于转生异世界一向是无所谓的 | `L1-简单` | 🟡 待实机 | 公开 | `nav` | — | [4075704.md](407-战意奔涌/4075704.md) |
+| `4075704` | 阿哈对于转生异世界一向是无所谓的 | `L1-简单` | ✅ 已验证 | 公开 | `nav` | — | [4075704.md](407-战意奔涌/4075704.md) |
 | `4075803` | 抢麦大赛 | `L1-简单` | ✅ 已验证 | 公开 | `combat` | — | [4075803.md](407-战意奔涌/4075803.md) |
 | `4073005` | 对、对、对、对不起 | `L2-中等` | ✅ 已验证 | 🔒 | `combat` | — | [4073005.md](407-战意奔涌/4073005.md) |
 | `4073008` | 存在朝向死亡 | `L2-中等` | ✅ 已验证 | 公开 | `combat` | — | [4073008.md](407-战意奔涌/4073008.md) |
-| `4073012` | All my people, all my people… | `L2-中等` | 🟡 待实机 | 公开 | `combat` | [`cw_reroll_hunt.py`](../../scripts/tasks/cw_reroll_hunt.py) / [`cw_boss_guard.py`](../../scripts/tasks/cw_boss_guard.py) / [`cw_reroll.ps1`](../../scripts/tasks/cw_reroll.ps1) | [4073012.md](407-战意奔涌/4073012.md) |
+| `4073012` | All my people, all my people… | `L2-中等` | ✅ 已验证 | 公开 | `combat` | [`cw_reroll_hunt.py`](../../scripts/tasks/cw_reroll_hunt.py) / [`cw_boss_guard.py`](../../scripts/tasks/cw_boss_guard.py) / [`cw_reroll.ps1`](../../scripts/tasks/cw_reroll.ps1) | [4073012.md](407-战意奔涌/4073012.md) |
 | `4073402` | 忽冷忽热 | `L2-中等` | ✅ 已验证 | 🔒 | `script` | [`support_hunter.py`](../../scripts/tools/support_hunter.py) / [`jq_loop.py`](../../scripts/tasks/jq_loop.py) | [4073402.md](407-战意奔涌/4073402.md) |
 | `4073407` | 就是地道！ | `L2-中等` | ✅ 已验证 | 公开 | `script` | [`tea_battle_once.py`](../../scripts/tasks/tea_battle_once.py) / [`tea_loop.ps1`](../../scripts/tasks/tea_loop.ps1) | [4073407.md](407-战意奔涌/4073407.md) |
 | `4073504` | 青丘行军 | `L2-中等` | ✅ 已验证 | 🔒 | `script` | [`support_hunter.py`](../../scripts/tools/support_hunter.py) / [`jq_loop.py`](../../scripts/tasks/jq_loop.py) | [4073504.md](407-战意奔涌/4073504.md) |
@@ -144,7 +159,7 @@
 | `4075208` | 生化危机 | `L2-中等` | 🟡 待实机 | 公开 | `combat` | [`cw_reroll_hunt.py`](../../scripts/tasks/cw_reroll_hunt.py) / [`cw_boss_guard.py`](../../scripts/tasks/cw_boss_guard.py) / [`cw_reroll.ps1`](../../scripts/tasks/cw_reroll.ps1) | [4075208.md](407-战意奔涌/4075208.md) |
 | `4075301` | 炉火不熄，百炼成兵 | `L2-中等` | ✅ 已验证 | 🔒 | `script` | [`support_hunter.py`](../../scripts/tools/support_hunter.py) / [`blade_loop.py`](../../scripts/tasks/blade_loop.py) | [4075301.md](407-战意奔涌/4075301.md) |
 | `4075412` | 现学现卖 | `L2-中等` | ✅ 已验证 | 公开 | `combat` | — | [4075412.md](407-战意奔涌/4075412.md) |
-| `4075707` | 笑容的正统性证明 | `L2-中等` | 🟡 待实机 | 公开 | `combat` | — | [4075707.md](407-战意奔涌/4075707.md) |
+| `4075707` | 笑容的正统性证明 | `L2-中等` | ✅ 已验证 | 公开 | `combat` | — | [4075707.md](407-战意奔涌/4075707.md) |
 | `4075302` | 刀声剑声打铁声，声声入耳 | `L3-困难` | ✅ 已验证 | 🔒 | `script` | [`support_hunter.py`](../../scripts/tools/support_hunter.py) / [`blade_loop.py`](../../scripts/tasks/blade_loop.py) | [4075302.md](407-战意奔涌/4075302.md) |
 | `4075305` | 万劫不复 | `L3-困难` | ✅ 已验证 | 🔒 | `script` | [`support_hunter.py`](../../scripts/tools/support_hunter.py) / [`blade_loop.py`](../../scripts/tasks/blade_loop.py) / [`blade_calyx_6ult.py`](../../scripts/tasks/blade_calyx_6ult.py) | [4075305.md](407-战意奔涌/4075305.md) |
 | `4073405` | 科学怪狗 | `L4-特殊受限` | 🟡 待实机 | 公开 | `combat` | — | [4073405.md](407-战意奔涌/4073405.md) |
@@ -159,7 +174,7 @@
 | `4082608` | 致世界上的另一个我 | `L4-特殊受限` | 🟡 待实机 | 🔒 | `manual` | — | [4082608.md](408-瞬息欢愉/4082608.md) |
 | `4082707` | 速喜朱雀吉行方 | `L4-特殊受限` | ✅ 已验证 | 🔒 | `nav` | — | [4082707.md](408-瞬息欢愉/4082707.md) |
 
-## 409-果壳中的宇宙（29 条）
+## 409-果壳中的宇宙（30 条）
 
 | ID | 成就名 | 难度 | 验证 | 隐藏 | 自动化 | 关联脚本 | 卡片 |
 | --- | --- | :---: | :---: | :---: | :---: | --- | --- |
@@ -172,10 +187,10 @@
 | `4093621` | 1：4：9 | `L2-中等` | 🟡 待实机 | 🔒 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4093621.md](409-果壳中的宇宙/4093621.md) |
 | `4092601` | 《菲雅尔塔的春天》 | `L3-困难` | 🟡 待实机 | 🔒 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4092601.md](409-果壳中的宇宙/4092601.md) |
 | `4092604` | 铁血战士 | `L3-困难` | 🟡 待实机 | 🔒 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4092604.md](409-果壳中的宇宙/4092604.md) |
-| `4092605` | 象征交换与死亡 | `L3-困难` | 🟡 待实机 | 🔒 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4092605.md](409-果壳中的宇宙/4092605.md) |
-| `4092606` | 模拟宇宙不是一天建成的 | `L3-困难` | 🟡 待实机 | 🔒 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4092606.md](409-果壳中的宇宙/4092606.md) |
+| `4092605` | 象征交换与死亡 | `L3-困难` | ✅ 已验证 | 🔒 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4092605.md](409-果壳中的宇宙/4092605.md) |
+| `4092606` | 模拟宇宙不是一天建成的 | `L3-困难` | ✅ 已验证 | 🔒 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4092606.md](409-果壳中的宇宙/4092606.md) |
 | `4092607` | 弹指一挥 | `L3-困难` | 🟡 待实机 | 🔒 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4092607.md](409-果壳中的宇宙/4092607.md) |
-| `4092608` | 重返克兰达夫 | `L3-困难` | 🟡 待实机 | 🔒 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4092608.md](409-果壳中的宇宙/4092608.md) |
+| `4092608` | 重返克兰达夫 | `L3-困难` | ✅ 已验证 | 🔒 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4092608.md](409-果壳中的宇宙/4092608.md) |
 | `4092617` | 智库长 | `L3-困难` | 🟡 待实机 | 🔒 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4092617.md](409-果壳中的宇宙/4092617.md) |
 | `4092913` | 莱博维茨的丧钟 | `L3-困难` | ✅ 已验证 | 公开 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4092913.md](409-果壳中的宇宙/4092913.md) |
 | `4092915` | 变化的位面 | `L3-困难` | ✅ 已验证 | 公开 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4092915.md](409-果壳中的宇宙/4092915.md) |
@@ -188,7 +203,8 @@
 | `4092924` | 黑塔的宝藏 | `L3-困难` | ✅ 已验证 | 公开 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4092924.md](409-果壳中的宇宙/4092924.md) |
 | `4092934` | 古旧空间的钥匙 | `L3-困难` | ✅ 已验证 | 🔒 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4092934.md](409-果壳中的宇宙/4092934.md) |
 | `4092935` | 诅咒之王 | `L3-困难` | ✅ 已验证 | 🔒 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4092935.md](409-果壳中的宇宙/4092935.md) |
-| `4092603` | 心房客 | `L4-特殊受限` | 🟡 待实机 | 🔒 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4092603.md](409-果壳中的宇宙/4092603.md) |
+| `4092603` | 心房客 | `L4-特殊受限` | ✅ 已验证 | 🔒 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4092603.md](409-果壳中的宇宙/4092603.md) |
 | `4092618` | 手可摘星辰 | `L4-特殊受限` | 🟡 待实机 | 🔒 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4092618.md](409-果壳中的宇宙/4092618.md) |
 | `4092619` | Q先生 | `L4-特殊受限` | 🟡 待实机 | 🔒 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4092619.md](409-果壳中的宇宙/4092619.md) |
 | `4092620` | 欢迎来到瓦尔哈拉 | `L4-特殊受限` | 🟡 待实机 | 🔒 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4092620.md](409-果壳中的宇宙/4092620.md) |
+| `4092801` | 纯美的自助 | `L4-特殊受限` | 🟡 待实机 | 🔒 | `script` | [`su_room_runner.py`](../../scripts/tools/su_room_runner.py) | [4092801.md](409-果壳中的宇宙/4092801.md) |
