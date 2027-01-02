@@ -72,12 +72,20 @@ CONFIRM_TOP_STD_MAX = 25.0
 WORLD_IOU_MIN = 0.35
 PLAN_SNAP_RADIUS = 24
 STALL_DELTA_MIN = 2.0
+MINIMAP_CORR_MIN = 0.20
+MINIMAP_MOVE_RESET_PX = 3.0
+MINIMAP_BLIND_LIMIT = 6
+PEEL_STALL_STREAK = 2
 MAX_STALL_STREAK = 4
 MAX_RECOVERIES = 3
 MAX_UI_STUCK = 8
 MAX_SKIP_CLICKS = 20
 COMBAT_TOGGLE_COOLDOWN_S = 15.0
 COMBAT_TOGGLE_CONFIRM_FRAMES = 2
+TURN_DEADBAND_DEG = 16.0
+TURN_GAIN = 0.38
+TURN_MAX_DEG = 60.0
+INITIAL_MAP_GOTO_DIST_PX = 60.0
 
 # Pure-geometric 34x26 Sobel template for HSR dialogue hollow `▷|` icon (1080p space).
 _SKIP_TEMPLATE_CACHE: np.ndarray | None = None
@@ -239,6 +247,74 @@ def _frame_delta(im_a: Image.Image | None, im_b: Image.Image) -> float:
     return float(np.mean(np.abs(a - b)))
 
 
+_MINIMAP_RING_CACHE: tuple[np.ndarray, np.ndarray] | None = None
+
+
+def _get_minimap_ring_mask_and_window() -> tuple[np.ndarray, np.ndarray]:
+    global _MINIMAP_RING_CACHE
+    if _MINIMAP_RING_CACHE is not None:
+        return _MINIMAP_RING_CACHE
+    yy, xx = np.ogrid[:160, :160]
+    r = np.hypot(xx - 80.0, yy - 80.0)
+    mask = ((r >= 22.0) & (r <= 66.0)).astype(np.float32)
+    win = cv2.createHanningWindow((160, 160), cv2.CV_32F)
+    _MINIMAP_RING_CACHE = (mask, win)
+    return _MINIMAP_RING_CACHE
+
+
+def _minimap_motion_px(im_a: Image.Image | None, im_b: Image.Image | None) -> tuple[float, float] | None:
+    """Estimate player displacement in 160x160 minimap px via ring-masked phase correlation.
+
+    Masks out both the fixed outer circular bezel and the centered player arrow so
+    terrain translation is measured cleanly even when the full-frame delta is high
+    from camera rotation. Returns ``(distance_px, response)`` or ``None`` if unreadable.
+    """
+    if im_a is None or im_b is None:
+        return None
+    try:
+        mask, win = _get_minimap_ring_mask_and_window()
+        crops = []
+        for im in (im_a, im_b):
+            mx1, my1, mx2, my2 = obs_mod._scaled_roi(im, "minimap_box", (28, 42, 348, 362))
+            g = np.array(
+                im.crop((mx1, my1, mx2, my2)).resize((160, 160), Image.BILINEAR).convert("L"),
+                dtype=np.float32,
+            )
+            hp = g - cv2.GaussianBlur(g, (0, 0), 5.0)
+            crops.append(hp * mask * win)
+        (dx, dy), response = cv2.phaseCorrelate(crops[0], crops[1])
+        if not math.isfinite(response) or response < MINIMAP_CORR_MIN:
+            return None
+        return float(math.hypot(dx, dy)), float(response)
+    except Exception:
+        return None
+
+
+def _compute_damped_turn(
+    err: float,
+    desired_hdg: float,
+    prev_err: float | None,
+    prev_desired_hdg: float | None,
+    turn_scale: float,
+) -> tuple[float, float]:
+    """Compute a damped camera turn step and updated scale to prevent ping-pong oscillation."""
+    scale = float(turn_scale)
+    if (
+        prev_err is not None
+        and prev_desired_hdg is not None
+        and abs(nav_pc_bridge._angle_diff_deg(prev_desired_hdg, desired_hdg)) <= 30.0
+        and prev_err * err < 0.0
+    ):
+        scale = max(0.35, scale * 0.6)
+    elif prev_err is not None and prev_err * err > 0.0 and abs(err) > 25.0:
+        scale = min(1.0, scale * 1.1)
+    if abs(err) <= TURN_DEADBAND_DEG:
+        return 0.0, scale
+    step = err * TURN_GAIN * scale
+    step = max(-TURN_MAX_DEG, min(TURN_MAX_DEG, step))
+    return float(step), scale
+
+
 def _emit(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, ensure_ascii=False), flush=True)
 
@@ -366,6 +442,14 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
     stop_file = _resolve_stop_file(args)
 
     prev_im: Image.Image | None = None
+    stall_anchor_im: Image.Image | None = None
+    unmoved_blind_streak = 0
+    peel_attempted_for_anchor = False
+    peel_dir = 1.0
+    turn_scale = 1.0
+    prev_turn_err: float | None = None
+    prev_desired_hdg: float | None = None
+    initial_map_checked = False
     last_state: str | None = None
     last_action: str | None = None
     steps_run = 0
@@ -443,6 +527,12 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
             if state != "combat":
                 auto_off_streak = 0
                 speed_off_streak = 0
+            if state != "world":
+                stall_anchor_im = None
+                unmoved_blind_streak = 0
+                peel_attempted_for_anchor = False
+                prev_turn_err = None
+                prev_desired_hdg = None
 
             if state == "dialogue_confirm":
                 if skip_clicks >= MAX_SKIP_CLICKS:
@@ -526,12 +616,71 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                     action_taken = f"press_f({f_txt[:20]})"
                     last_action = action_taken
                     stall_streak = 0
+                    unmoved_blind_streak = 0
+                    stall_anchor_im = None
+                    peel_attempted_for_anchor = False
                     cli.note(action_taken, state=state, reason="interact prompt detected")
                 else:
-                    if delta < STALL_DELTA_MIN:
-                        stall_streak += 1
-                    else:
+                    target = detect_minimap_gold_target(im)
+                    target_dist = (
+                        math.hypot(target[0] - mp.MM_CENTER[0], target[1] - mp.MM_CENTER[1])
+                        if target is not None
+                        else None
+                    )
+                    if (
+                        not getattr(args, "no_initial_map_goto", False)
+                        and not initial_map_checked
+                        and (target_dist is None or target_dist >= INITIAL_MAP_GOTO_DIST_PX)
+                    ):
+                        initial_map_checked = True
+                        dist_lbl = f"{target_dist:.1f}" if target_dist is not None else "off"
+                        cli.note("initial_map_goto", state=state, reason=f"start dist={dist_lbl}")
+                        rec = tp.teleport_via_quest_goto(backend="pc_bridge", pc_client=cli)
+                        if not rec.get("ok"):
+                            try:
+                                post_st = classify_pc_state(cli.capture_pil_image())["state"]
+                                if post_st != "world":
+                                    cli.key_hold("esc", hold_ms=80, post_ms=450)
+                            except Exception:
+                                pass
+                        action_taken = f"initial_map_goto({rec.get('reason')})"
+                        last_action = action_taken
+                        cli.note(action_taken, state=state, reason=f"ok={rec.get('ok')} dist={dist_lbl}")
+                        prev_im = None
+                        stall_anchor_im = None
                         stall_streak = 0
+                        unmoved_blind_streak = 0
+                        peel_attempted_for_anchor = False
+                        prev_turn_err = None
+                        prev_desired_hdg = None
+                        continue
+
+                    if not initial_map_checked and target_dist is not None and target_dist < INITIAL_MAP_GOTO_DIST_PX:
+                        initial_map_checked = True
+
+                    mm_note = "mm=init"
+                    if stall_anchor_im is None:
+                        stall_anchor_im = im
+                        if delta < STALL_DELTA_MIN and prev_im is not None:
+                            stall_streak += 1
+                            mm_note = f"mm=none,delta={delta:.2f}"
+                    else:
+                        mm = _minimap_motion_px(stall_anchor_im, im)
+                        if mm is not None:
+                            moved_px, mm_resp = mm
+                            unmoved_blind_streak = 0
+                            if moved_px >= MINIMAP_MOVE_RESET_PX:
+                                stall_anchor_im = im
+                                stall_streak = 0
+                                peel_attempted_for_anchor = False
+                            else:
+                                stall_streak += 1
+                            mm_note = f"mm={moved_px:.1f}px@{mm_resp:.2f}"
+                        else:
+                            unmoved_blind_streak += 1
+                            if delta < STALL_DELTA_MIN or unmoved_blind_streak >= MINIMAP_BLIND_LIMIT:
+                                stall_streak += 1
+                            mm_note = f"mm=none({unmoved_blind_streak}),delta={delta:.2f}"
 
                     if stall_streak >= MAX_STALL_STREAK:
                         if recoveries >= MAX_RECOVERIES:
@@ -539,18 +688,40 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                             break
                         recoveries += 1
                         stall_streak = 0
-                        cli.note("recover_quest_goto", state=state, reason=f"stall attempt {recoveries}/{MAX_RECOVERIES}")
+                        unmoved_blind_streak = 0
+                        stall_anchor_im = None
+                        peel_attempted_for_anchor = False
+                        prev_turn_err = None
+                        prev_desired_hdg = None
+                        cli.note("recover_quest_goto", state=state, reason=f"stall attempt {recoveries}/{MAX_RECOVERIES} {mm_note}")
                         rec = tp.teleport_via_quest_goto(backend="pc_bridge", pc_client=cli)
                         if rec.get("ok"):
                             action_taken = "teleport_quest_goto_ok"
                         else:
+                            try:
+                                post_st = classify_pc_state(cli.capture_pil_image())["state"]
+                                if post_st != "world":
+                                    cli.key_hold("esc", hold_ms=80, post_ms=450)
+                            except Exception:
+                                pass
                             cli.key_hold("s", hold_ms=800, post_ms=150)
-                            nav_pc_bridge._turn_deg(cli, 110.0, px_per_deg)
+                            nav_pc_bridge._turn_deg(cli, 110.0 * peel_dir, px_per_deg)
+                            peel_dir = -peel_dir
                             action_taken = f"unstuck_back_turn({rec.get('reason')})"
                         last_action = action_taken
                         cli.note(action_taken, state=state)
+                    elif stall_streak == PEEL_STALL_STREAK and not peel_attempted_for_anchor:
+                        peel_attempted_for_anchor = True
+                        cli.key_hold("s", hold_ms=700, post_ms=150)
+                        nav_pc_bridge._turn_deg(cli, 90.0 * peel_dir, px_per_deg)
+                        cli.key_hold("w+shift", hold_ms=900, post_ms=150)
+                        action_taken = f"unstuck_peel(dir={'R' if peel_dir > 0 else 'L'})"
+                        peel_dir = -peel_dir
+                        prev_turn_err = None
+                        prev_desired_hdg = None
+                        last_action = action_taken
+                        cli.note(action_taken, state=state, reason=f"{mm_note} stall={stall_streak}")
                     else:
-                        target = detect_minimap_gold_target(im)
                         desired_hdg = None
                         plan_note = "no_target_forward"
                         if target is not None:
@@ -564,17 +735,23 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                                 oy = target[1] - mp.MM_CENTER[1]
                                 desired_hdg = (math.degrees(math.atan2(ox, -oy)) + 360.0) % 360.0
                                 plan_note = f"fallback_hdg={desired_hdg:.1f}"
+                        turn_note = ""
                         if desired_hdg is not None:
                             cur = info["camera_deg"] if info["camera_deg"] >= 0 and info["camera_snr"] >= 4.0 else info["heading_deg"]
                             if cur >= 0:
                                 err = nav_pc_bridge._angle_diff_deg(cur, desired_hdg)
-                                if abs(err) > 12.0:
-                                    step_turn = max(-120.0, min(120.0, err * 0.7))
+                                step_turn, turn_scale = _compute_damped_turn(
+                                    err, desired_hdg, prev_turn_err, prev_desired_hdg, turn_scale
+                                )
+                                prev_turn_err = err
+                                prev_desired_hdg = desired_hdg
+                                if step_turn != 0.0:
                                     nav_pc_bridge._turn_deg(cli, step_turn, px_per_deg)
+                                turn_note = f" err={err:.1f} turn={step_turn:.1f} ts={turn_scale:.2f}"
                         cli.key_hold("w+shift", hold_ms=800, post_ms=150)
                         action_taken = f"nav_sprint({plan_note})"
                         last_action = action_taken
-                        cli.note(action_taken, state=state, reason=f"delta={delta:.2f} stall={stall_streak}")
+                        cli.note(action_taken, state=state, reason=f"{mm_note} delta={delta:.2f} stall={stall_streak}{turn_note}")
 
             else:
                 # ui_or_dialogue
@@ -653,6 +830,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--interval-s", type=float, default=0.1)
     ap.add_argument("--no-skip", action="store_true")
     ap.add_argument("--no-focus", action="store_true", help="Do not focus the game window on startup")
+    ap.add_argument("--no-initial-map-goto", action="store_true", help="Skip one-time map quest-goto check when starting far from the objective")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument(
         "--stop-file",

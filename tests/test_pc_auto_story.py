@@ -331,7 +331,13 @@ class TestPCAutoStoryStopHandoff(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             stop_file = pathlib.Path(td) / "last_stop.json"
             args = types.SimpleNamespace(
-                max_steps=40, max_minutes=1.0, interval_s=0.0, no_skip=False, dry_run=False, stop_file=str(stop_file)
+                max_steps=40,
+                max_minutes=1.0,
+                interval_s=0.0,
+                no_skip=False,
+                no_initial_map_goto=True,
+                dry_run=False,
+                stop_file=str(stop_file),
             )
             with (
                 mock.patch.object(pas, "classify_pc_state", return_value=world_info),
@@ -347,9 +353,10 @@ class TestPCAutoStoryStopHandoff(unittest.TestCase):
             self.assertEqual(tp_mock.call_count, pas.MAX_RECOVERIES)
             self.assertIsNone(data["quest_title"])
             self.assertEqual(data["stall_streak"], pas.MAX_STALL_STREAK)
-            # On the step that hit stall-limit, no extra sprint/turn was issued after MAX_RECOVERIES.
+            # Each peel step adds 1 extra key_hold ("s" + "w+shift"); final stall-limit step sends none.
+            peel_steps = pas.MAX_RECOVERIES + 1
             self.assertEqual(fake.click_at.call_count, 0)
-            self.assertEqual(fake.key_hold.call_count, data["steps_run"] - pas.MAX_RECOVERIES - 1)
+            self.assertEqual(fake.key_hold.call_count, data["steps_run"] - pas.MAX_RECOVERIES - 1 + peel_steps)
             fake.neutral.assert_called_once()
 
     def test_ui_stuck_limit_writes_handoff_and_no_extra_keys(self):
@@ -570,6 +577,153 @@ class TestPCAutoStoryAutoFocus(unittest.TestCase):
             # Loop continued and executed step 0
             self.assertTrue(any(e.get("kind") == "step" and e.get("step") == 0 for e in emitted))
 
+
+
+class TestPCAutoStoryStallTurnAndMapGoto(unittest.TestCase):
+    @staticmethod
+    def _make_world_image(shift_x: int = 0, shift_y: int = 0, bg: int = 40) -> Image.Image:
+        import cv2
+
+        arr = np.full((1080, 1920, 3), bg, dtype=np.uint8)
+        mx1, my1, mx2, my2 = pas.obs_mod._scaled_roi(Image.fromarray(arr), "minimap_box", (28, 42, 348, 362))
+        mm = np.full((my2 - my1, mx2 - mx1, 3), 50, dtype=np.uint8)
+        cv2.line(mm, (40 + shift_x, 20 + shift_y), (180 + shift_x, 240 + shift_y), (190, 190, 190), 8)
+        cv2.line(mm, (20 + shift_x, 120 + shift_y), (220 + shift_x, 80 + shift_y), (160, 160, 160), 6)
+        cv2.circle(mm, (120 + shift_x, 110 + shift_y), 18, (210, 210, 210), 4)
+        arr[my1:my2, mx1:mx2] = mm
+        return Image.fromarray(arr)
+
+    def test_minimap_motion_detects_stationary_and_shifted_terrain(self):
+        im_a = self._make_world_image(0, 0, bg=20)
+        im_same_mm = self._make_world_image(0, 0, bg=200)
+        moved_same = pas._minimap_motion_px(im_a, im_same_mm)
+        self.assertIsNotNone(moved_same)
+        assert moved_same is not None
+        self.assertLess(moved_same[0], pas.MINIMAP_MOVE_RESET_PX)
+
+        im_moved = self._make_world_image(16, -10, bg=200)
+        moved = pas._minimap_motion_px(im_a, im_moved)
+        self.assertIsNotNone(moved)
+        assert moved is not None
+        self.assertGreater(moved[0], 6.0)
+
+        flat = Image.new("RGB", (1920, 1080), color=(30, 30, 30))
+        self.assertIsNone(pas._minimap_motion_px(flat, flat))
+
+    def test_compute_damped_turn_suppresses_reversal_oscillation(self):
+        t1, s1 = pas._compute_damped_turn(50.0, 140.0, None, None, 1.0)
+        self.assertGreater(t1, 0.0)
+        self.assertAlmostEqual(s1, 1.0)
+        t2, s2 = pas._compute_damped_turn(-40.0, 138.0, 50.0, 140.0, s1)
+        self.assertLess(t2, 0.0)
+        self.assertLess(s2, s1)
+        t3, _ = pas._compute_damped_turn(10.0, 138.0, -40.0, 138.0, s2)
+        self.assertEqual(t3, 0.0)
+
+    def test_camera_spin_with_stationary_minimap_triggers_recovery(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        frames = [self._make_world_image(0, 0, bg=20 if i % 2 == 0 else 210) for i in range(6)]
+        fake.capture_pil_image.side_effect = frames
+        world_info = {
+            "state": "world",
+            "size": [1920, 1080],
+            "heading_deg": 135.0,
+            "heading_iou": 0.9,
+            "camera_deg": 135.0,
+            "camera_snr": 10.0,
+            "has_f": False,
+            "f_ratio": 0.0,
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            args = types.SimpleNamespace(
+                max_steps=6,
+                max_minutes=1.0,
+                interval_s=0.0,
+                no_skip=False,
+                no_focus=True,
+                no_initial_map_goto=True,
+                dry_run=False,
+                stop_file=str(stop_file),
+            )
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=world_info),
+                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                mock.patch.object(pas.tp, "teleport_via_quest_goto", return_value={"ok": True}) as tp_mock,
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(args, client=fake)
+            self.assertEqual(rc, 0)
+            self.assertGreaterEqual(tp_mock.call_count, 1)
+
+    def test_initial_map_goto_runs_once_when_far_and_skips_when_close(self):
+        world_info = {
+            "state": "world",
+            "size": [1920, 1080],
+            "heading_deg": 0.0,
+            "heading_iou": 0.9,
+            "camera_deg": 0.0,
+            "camera_snr": 8.0,
+            "has_f": False,
+            "f_ratio": 0.0,
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+        }
+        fake_far = mock.MagicMock()
+        fake_far.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        fake_far.capture_pil_image.return_value = Image.new("RGB", (1920, 1080), color=(40, 40, 50))
+        with tempfile.TemporaryDirectory() as td:
+            args = types.SimpleNamespace(
+                max_steps=2,
+                max_minutes=1.0,
+                interval_s=0.0,
+                no_skip=False,
+                no_focus=True,
+                no_initial_map_goto=False,
+                dry_run=False,
+                stop_file=str(pathlib.Path(td) / "last_stop.json"),
+            )
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=world_info),
+                mock.patch.object(pas, "detect_minimap_gold_target", return_value=(147, 142)),
+                mock.patch.object(pas.tp, "teleport_via_quest_goto", return_value={"ok": True, "reason": "OK"}) as tp_mock,
+                mock.patch.object(pas.mp, "plan_from_pil", return_value=({"segments": []}, None)),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                pas.run_loop(args, client=fake_far)
+            self.assertEqual(tp_mock.call_count, 1)
+
+        fake_near = mock.MagicMock()
+        fake_near.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        fake_near.capture_pil_image.return_value = Image.new("RGB", (1920, 1080), color=(40, 40, 50))
+        with tempfile.TemporaryDirectory() as td:
+            args = types.SimpleNamespace(
+                max_steps=2,
+                max_minutes=1.0,
+                interval_s=0.0,
+                no_skip=False,
+                no_focus=True,
+                no_initial_map_goto=False,
+                dry_run=False,
+                stop_file=str(pathlib.Path(td) / "last_stop.json"),
+            )
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=world_info),
+                mock.patch.object(pas, "detect_minimap_gold_target", return_value=(116, 112)),
+                mock.patch.object(pas.tp, "teleport_via_quest_goto", return_value={"ok": True, "reason": "OK"}) as tp_mock,
+                mock.patch.object(pas.mp, "plan_from_pil", return_value=({"segments": []}, None)),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                pas.run_loop(args, client=fake_near)
+            self.assertEqual(tp_mock.call_count, 0)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
