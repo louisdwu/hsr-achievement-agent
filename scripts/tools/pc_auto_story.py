@@ -462,11 +462,13 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                     stop_reason = "max-skip-clicks"
                     break
                 cx, cy = info["skip"]["click_xy"]
-                cli.click_at(cx, cy, post_ms=1000)
+                cfx, cfy = ui_coords.ref_to_client(*CONFIRM_BTN_REF, im.size[0], im.size[1])
+                cli.click_at(cx, cy, post_ms=900)
+                cli.click_at(cfx, cfy, post_ms=1200)
                 skip_clicks += 1
                 ui_stuck = 0
                 stall_streak = 0
-                action_taken = f"click_skip({cx},{cy})"
+                action_taken = f"click_skip_and_confirm({cx},{cy}->{cfx},{cfy})"
                 last_action = action_taken
                 cli.note(action_taken, state=state, reason=f"score={info['skip']['score']}")
 

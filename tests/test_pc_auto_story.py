@@ -71,6 +71,42 @@ class TestPCAutoStoryScalingAndDetection(unittest.TestCase):
         line_arr[58:60, 1430:1490] = 200
         self.assertFalse(pas.detect_skip_button(Image.fromarray(line_arr))["found"])
 
+    def test_dialogue_skip_clicks_skip_then_confirm_without_popup_detection(self):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
+        fake.capture_pil_image.return_value = Image.new("RGB", (1920, 1080), color=(40, 40, 50))
+        skip_state = {
+            "state": "dialogue_skip",
+            "size": [1920, 1080],
+            "skip": {"found": True, "score": 0.83, "click_xy": [1458, 60]},
+            "confirm": {"found": False, "click_xy": [1162, 760]},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            stop_file = pathlib.Path(td) / "last_stop.json"
+            args = types.SimpleNamespace(
+                max_steps=1,
+                max_minutes=1.0,
+                interval_s=0.0,
+                no_skip=False,
+                no_focus=True,
+                dry_run=False,
+                stop_file=str(stop_file),
+            )
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=skip_state),
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+                mock.patch("sys.stdout"),
+            ):
+                rc = pas.run_loop(args, client=fake)
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                fake.click_at.call_args_list,
+                [
+                    mock.call(1458, 60, post_ms=900),
+                    mock.call(1162, 760, post_ms=1200),
+                ],
+            )
+
     def test_dry_run_and_aspect_guard(self):
         fake = mock.MagicMock()
         fake.status.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
