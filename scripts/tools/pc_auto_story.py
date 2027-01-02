@@ -450,6 +450,7 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
     prev_turn_err: float | None = None
     prev_desired_hdg: float | None = None
     initial_map_checked = False
+    navigation_started = False
     last_state: str | None = None
     last_action: str | None = None
     steps_run = 0
@@ -621,6 +622,15 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                     peel_attempted_for_anchor = False
                     cli.note(action_taken, state=state, reason="interact prompt detected")
                 else:
+                    if not navigation_started:
+                        cli.key_hold("v", hold_ms=100, post_ms=600)
+                        navigation_started = True
+                        action_taken = "press_v_navigation"
+                        last_action = action_taken
+                        cli.note(action_taken, state=state, reason="prefer in-game quest navigation")
+                        prev_im = None
+                        continue
+
                     target = detect_minimap_gold_target(im)
                     target_dist = (
                         math.hypot(target[0] - mp.MM_CENTER[0], target[1] - mp.MM_CENTER[1])
@@ -664,6 +674,10 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                         if delta < STALL_DELTA_MIN and prev_im is not None:
                             stall_streak += 1
                             mm_note = f"mm=none,delta={delta:.2f}"
+                    elif last_action and last_action.startswith("unstuck_peel("):
+                        stall_anchor_im = im
+                        unmoved_blind_streak = 0
+                        mm_note = "mm=peel_rebase"
                     else:
                         mm = _minimap_motion_px(stall_anchor_im, im)
                         if mm is not None:

@@ -9,7 +9,7 @@ Key contract notes matching `standalone/windows-rocm-dev5/pc_bridge.py`:
   - Integer bounds: dx/dy in [-10000, 10000], wheel in [-120, 120] (in wheel
     notches; `pc_bridge.py` multiplies each notch by 120 in `plan_action`),
     budget_ms in [210, 1000].
-  - Allowed keyboard/mouse tokens: W/A/S/D/SHIFT/F/E/Q/M/ESC/ENTER/TAB/1-4
+  - Allowed keyboard/mouse tokens: W/A/S/D/SHIFT/F/E/Q/M/V/ESC/ENTER/TAB/1-4
     plus LMB/RMB/MMB. Keys such as SPACE/ALT/CTRL/WIN are rejected loudly.
   - Optional `note` RPC appends external/high-level decisions into
     Lumine2-9070GRE's unified `audit_log.py` timeline without touching input.
@@ -46,6 +46,7 @@ KEY_TO_CANON: dict[str, str] = {
     "e": "e",
     "q": "q",
     "m": "m",
+    "v": "v",
     "esc": "esc",
     "escape": "esc",
     "enter": "enter",
@@ -129,7 +130,7 @@ def normalize_key(key: str) -> str:
     if token not in KEY_TO_CANON:
         raise PCBridgeError(
             f"unsupported pc_bridge key {key!r} "
-            f"(supported: W/A/S/D/SHIFT/F/E/Q/M/ESC/ENTER/TAB/1-4/LMB/RMB/MMB)"
+            f"(supported: W/A/S/D/SHIFT/F/E/Q/M/V/ESC/ENTER/TAB/1-4/LMB/RMB/MMB)"
         )
     return KEY_TO_CANON[token]
 

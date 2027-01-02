@@ -623,7 +623,7 @@ class TestPCAutoStoryStallTurnAndMapGoto(unittest.TestCase):
     def test_camera_spin_with_stationary_minimap_triggers_recovery(self):
         fake = mock.MagicMock()
         fake.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
-        frames = [self._make_world_image(0, 0, bg=20 if i % 2 == 0 else 210) for i in range(6)]
+        frames = [self._make_world_image(0, 0, bg=20 if i % 2 == 0 else 210) for i in range(7)]
         fake.capture_pil_image.side_effect = frames
         world_info = {
             "state": "world",
@@ -641,7 +641,7 @@ class TestPCAutoStoryStallTurnAndMapGoto(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             stop_file = pathlib.Path(td) / "last_stop.json"
             args = types.SimpleNamespace(
-                max_steps=6,
+                max_steps=7,
                 max_minutes=1.0,
                 interval_s=0.0,
                 no_skip=False,
@@ -660,6 +660,77 @@ class TestPCAutoStoryStallTurnAndMapGoto(unittest.TestCase):
                 rc = pas.run_loop(args, client=fake)
             self.assertEqual(rc, 0)
             self.assertGreaterEqual(tp_mock.call_count, 1)
+
+    def _run_navigation_positions(self, positions):
+        fake = mock.MagicMock()
+        fake.ensure_can_control.return_value = {
+            "details": {"width": 1920, "height": 1080}
+        }
+        frames = [self._make_world_image(position, 0) for position in positions]
+        fake.capture_pil_image.side_effect = [frames[0], *frames]
+        world_info = {
+            "state": "world",
+            "has_f": False,
+            "heading_deg": 0.0,
+            "camera_deg": 0.0,
+            "camera_snr": 8.0,
+        }
+        emitted = []
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            stop_file = pathlib.Path(temporary_dir) / "last_stop.json"
+            args = types.SimpleNamespace(
+                max_steps=len(frames) + 1,
+                max_minutes=1.0,
+                interval_s=0.0,
+                no_skip=False,
+                no_focus=True,
+                no_initial_map_goto=True,
+                dry_run=False,
+                stop_file=str(stop_file),
+            )
+            with (
+                mock.patch.object(pas, "classify_pc_state", return_value=world_info),
+                mock.patch.object(pas, "detect_minimap_gold_target", return_value=None),
+                mock.patch.object(pas, "_frame_delta", return_value=10.0),
+                mock.patch.object(pas, "_emit", side_effect=emitted.append),
+                mock.patch.object(pas.tp, "teleport_via_quest_goto", return_value={"ok": True}) as teleport_mock,
+                mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
+            ):
+                self.assertEqual(pas.run_loop(args, client=fake), 0)
+            handoff = json.loads(stop_file.read_text(encoding="utf-8"))
+        return fake, teleport_mock, emitted, handoff
+
+    def test_peel_motion_preserves_stall_and_escalates_to_teleport(self):
+        for peel_shift in (6, 7):
+            with self.subTest(peel_shift=peel_shift):
+                fake, teleport_mock, emitted, handoff = self._run_navigation_positions(
+                    [0, 0, 0, peel_shift, peel_shift, peel_shift]
+                )
+                teleport_mock.assert_called_once()
+                steps = [event for event in emitted if event["kind"] == "step"]
+                self.assertEqual([event["stall_streak"] for event in steps], [0, 1, 2, 2, 3, 0])
+                self.assertEqual(sum(event["action"].startswith("unstuck_peel(") for event in steps), 1)
+                self.assertEqual(handoff["recoveries"], 1)
+                self.assertEqual(fake.key_hold.call_args_list[0], mock.call("v", hold_ms=100, post_ms=600))
+                self.assertEqual(sum(call.args[0] == "v" for call in fake.key_hold.call_args_list), 1)
+
+    def test_forward_motion_after_peel_still_resets_stall(self):
+        _, teleport_mock, emitted, handoff = self._run_navigation_positions([0, 0, 0, 6, 12])
+        teleport_mock.assert_not_called()
+        steps = [event for event in emitted if event["kind"] == "step"]
+        self.assertEqual([event["stall_streak"] for event in steps], [0, 1, 2, 2, 0])
+        self.assertEqual(handoff["stall_streak"], 0)
+
+    def test_repeated_peels_hit_recovery_limit_before_step_budget(self):
+        positions = []
+        for attempt in range(pas.MAX_RECOVERIES + 1):
+            anchor = attempt * 6
+            positions.extend([anchor, anchor, anchor, anchor + 6, anchor + 6, anchor + 6])
+        _, teleport_mock, emitted, handoff = self._run_navigation_positions(positions)
+        self.assertEqual(teleport_mock.call_count, pas.MAX_RECOVERIES)
+        self.assertEqual(handoff["reason"], "stall-limit")
+        self.assertLess(handoff["steps_run"], 300)
+        self.assertEqual(emitted[-1]["reason"], "stall-limit")
 
     def test_initial_map_goto_runs_once_when_far_and_skips_when_close(self):
         world_info = {
@@ -697,8 +768,13 @@ class TestPCAutoStoryStallTurnAndMapGoto(unittest.TestCase):
                 mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
                 mock.patch("sys.stdout"),
             ):
+                fake_far.attach_mock(tp_mock, "teleport")
                 pas.run_loop(args, client=fake_far)
             self.assertEqual(tp_mock.call_count, 1)
+            self.assertLess(
+                fake_far.mock_calls.index(mock.call.key_hold("v", hold_ms=100, post_ms=600)),
+                fake_far.mock_calls.index(mock.call.teleport(backend="pc_bridge", pc_client=fake_far)),
+            )
 
         fake_near = mock.MagicMock()
         fake_near.ensure_can_control.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}

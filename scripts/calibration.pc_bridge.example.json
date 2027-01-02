@@ -1,0 +1,17 @@
+{
+  "turn_step_px": 45,
+  "backend": "pc_bridge",
+  "px_per_deg": 14.3,
+  "resolution": [1920, 1080],
+  "notes": "Measured PC bridge camera sensitivity at 1080p; recalibrate when mouse sensitivity or resolution changes.",
+  "samples": [
+    {
+      "dx": -360,
+      "delta_deg": -24.1
+    },
+    {
+      "dx": -720,
+      "delta_deg": -52.5
+    }
+  ]
+}

@@ -28,6 +28,10 @@
 
 对应环境变量：`HSR_BACKEND=pc_bridge`、`HSR_PC_BRIDGE_HOST`、`HSR_PC_BRIDGE_PORT`、`HSR_PC_BRIDGE_CALLER`。
 
+镜头校准读取本地 `scripts/calibration.json`（已忽略）。1080p 实测 `dx=-360 → -24.1°`、`dx=-720 → -52.5°`，采用 `px_per_deg=14.3`；可复制 `scripts/calibration.pc_bridge.example.json` 为本地配置，灵敏度或分辨率变化后重新校准。
+
+自动剧情首次寻路先按一次 `V`，随后使用既有地图任务传送与 A*。脱墙动作后的第一帧仅重建小地图基准，保留 `stall_streak` 和 peel 标记；后续正常前进才复位，持续撞墙会升级传送并在恢复次数耗尽后以 `stall-limit` 停机。
+
 ## 3. 常用命令
 
 ```bash
@@ -82,7 +86,7 @@ python scripts/tools/story_ctl.py watch --interval-s 15 --stall-warn-s 90 --max-
 ## 5. 协议与安全边界
 
 - **6 片 30 Hz 固定契约**：每个动作 batch 为 `200 ms`；`dx/dy ∈ [-10000, 10000]`、`wheel ∈ [-120, 120]`（`pc_bridge.py` 在 `plan_action` 中会将滚轮格数乘以 `120`，适配器已自动将 Win32 `±120` 单位归一为格数）。
-- **允许按键**：`W/A/S/D/SHIFT/F/E/Q/M/ESC/ENTER/TAB/1-4` 与 `LMB/RMB/MMB`；`SPACE/ALT/CTRL/WIN` 等受限键会被显式拒绝。
+- **允许按键**：`W/A/S/D/SHIFT/F/E/Q/M/V/ESC/ENTER/TAB/1-4` 与 `LMB/RMB/MMB`；`SPACE/ALT/CTRL/WIN` 等受限键会被显式拒绝。
 - **坐标空间**：保持 PC 16:9 布局与 `f_template.json`（与 `win32` 相同，`TeleportRunner` 按 `2560×1440` 参考系等比缩放到当前 `1920×1080` 客户端）。
 - **统一审计**：`nav_pc_bridge.py` 执行的高层动作会尽力通过 `note` RPC 写入 `Lumine2-9070GRE/standalone/windows-rocm-dev5/results/logs/audit/activity.log`（旧版桥不支持 `note` 时静默降级）。
 - **不做绕过**：适配器不绕过 UAC、Session 0 隔离或 `pc_bridge.py` 的 PID/HWND/会话校验。

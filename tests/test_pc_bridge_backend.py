@@ -158,6 +158,14 @@ class TestPCBridgeProtocol(unittest.TestCase):
         with self.assertRaises(pcb.PCBridgeError):
             client.key_hold("space", hold_ms=100)
 
+    def test_quest_navigation_v_key_reaches_rpc(self):
+        rpc = FakeBridgeRPC()
+        client = pcb.PCBridgeClient(send_fn=rpc, sleep_fn=lambda _: None)
+        client.key_hold("V", hold_ms=100)
+        self.assertEqual(len(rpc.actions), 1)
+        self.assertEqual(rpc.actions[0]["keys"][0], ["v"])
+        self.assertTrue(all(keys == ["v"] for keys in rpc.actions[0]["keys"][:3]))
+
 
 class TestPCBridgeTeleportBackend(unittest.TestCase):
     def test_factory_and_methods(self):
@@ -218,6 +226,16 @@ class TestNavPCBridgeAndConfig(unittest.TestCase):
         self.assertEqual(res["final"], 89.0)
         self.assertEqual(res["iters"], 2)
         self.assertTrue(rpc.actions[0]["dx"] > 0)
+
+    def test_measured_pc_bridge_calibration_controls_turn_distance(self):
+        calibration_path = str(SCRIPTS_DIR / "calibration.pc_bridge.example.json")
+        with mock.patch.object(nav_pc_bridge, "CAL_PATH", calibration_path):
+            px_per_deg = nav_pc_bridge.load_px_per_deg()
+        client = mock.MagicMock()
+        self.assertEqual(px_per_deg, 14.3)
+        result = nav_pc_bridge._turn_deg(client, -90.0, px_per_deg)
+        self.assertEqual(result["dx"], -1287)
+        client.mouse_rel.assert_called_once_with(dx=-1287, post_ms=80)
 
 
 if __name__ == "__main__":
