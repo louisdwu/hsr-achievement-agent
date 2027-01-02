@@ -77,6 +77,7 @@ MAX_RECOVERIES = 3
 MAX_UI_STUCK = 8
 MAX_SKIP_CLICKS = 20
 COMBAT_TOGGLE_COOLDOWN_S = 15.0
+COMBAT_TOGGLE_CONFIRM_FRAMES = 2
 
 # Pure-geometric 34x26 Sobel template for HSR dialogue `▶|` icon (1080p space).
 _SKIP_TEMPLATE_CACHE: np.ndarray | None = None
@@ -371,6 +372,8 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
     recoveries = 0
     last_auto_click_at = -1e9
     last_speed_click_at = -1e9
+    auto_off_streak = 0
+    speed_off_streak = 0
     stop_reason = "max-steps"
     started = False
 
@@ -414,6 +417,10 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                 _emit({"kind": "step", "step": step, "state": state, "delta": round(delta, 2), "action": "dry-run", "info": info})
                 continue
 
+            if state != "combat":
+                auto_off_streak = 0
+                speed_off_streak = 0
+
             if state == "dialogue_confirm":
                 if skip_clicks >= MAX_SKIP_CLICKS:
                     stop_reason = "max-skip-clicks"
@@ -446,12 +453,19 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                 cw, ch = im.size
                 comb = info["combat"]
                 now_mono = time.monotonic()
-                if comb.get("auto_battle") is False and (now_mono - last_auto_click_at) >= COMBAT_TOGGLE_COOLDOWN_S:
+                auto_flag = comb.get("auto_battle")
+                speed_flag = comb.get("speed_2x")
+                auto_off_streak = auto_off_streak + 1 if auto_flag is False else 0
+                speed_off_streak = speed_off_streak + 1 if speed_flag is False else 0
+                auto_cd_rem = max(0.0, COMBAT_TOGGLE_COOLDOWN_S - (now_mono - last_auto_click_at))
+                speed_cd_rem = max(0.0, COMBAT_TOGGLE_COOLDOWN_S - (now_mono - last_speed_click_at))
+                note_reason: str | None = None
+                if auto_flag is False and auto_off_streak >= COMBAT_TOGGLE_CONFIRM_FRAMES and auto_cd_rem <= 0.0:
                     ax, ay = ui_coords.ref_to_client(*ui_coords.get_ui_point("combat_auto_battle", (2305, 70)), cw, ch)
                     cli.click_at(ax, ay, post_ms=300)
                     last_auto_click_at = now_mono
                     action_taken = f"enable_auto_battle({ax},{ay})"
-                elif comb.get("speed_2x") is False and (now_mono - last_speed_click_at) >= COMBAT_TOGGLE_COOLDOWN_S:
+                elif speed_flag is False and speed_off_streak >= COMBAT_TOGGLE_CONFIRM_FRAMES and speed_cd_rem <= 0.0:
                     sx, sy = ui_coords.ref_to_client(*ui_coords.get_ui_point("combat_speed_2x", (2180, 70)), cw, ch)
                     cli.click_at(sx, sy, post_ms=300)
                     last_speed_click_at = now_mono
@@ -459,8 +473,18 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
                 else:
                     time.sleep(2.0)
                     action_taken = "wait_combat"
+                    if auto_flag is False:
+                        if auto_off_streak < COMBAT_TOGGLE_CONFIRM_FRAMES:
+                            note_reason = f"confirm_auto:{auto_off_streak}/{COMBAT_TOGGLE_CONFIRM_FRAMES}"
+                        else:
+                            note_reason = f"cooldown_auto:{auto_cd_rem:.1f}s"
+                    elif speed_flag is False:
+                        if speed_off_streak < COMBAT_TOGGLE_CONFIRM_FRAMES:
+                            note_reason = f"confirm_speed:{speed_off_streak}/{COMBAT_TOGGLE_CONFIRM_FRAMES}"
+                        else:
+                            note_reason = f"cooldown_speed:{speed_cd_rem:.1f}s"
                 last_action = action_taken
-                cli.note(action_taken, state=state)
+                cli.note(action_taken, state=state, **({"reason": note_reason} if note_reason else {}))
 
             elif state == "world":
                 ui_stuck = 0

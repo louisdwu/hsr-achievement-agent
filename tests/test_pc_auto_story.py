@@ -76,37 +76,121 @@ class TestPCAutoStoryScalingAndDetection(unittest.TestCase):
             self.assertEqual(rc2, 2)
             self.assertFalse(default_stop.exists())
 
-    def test_combat_toggle_debounced(self):
+    def _run_combat_sequence(self, states: list[dict], monotonic_values: list[float]):
         fake = mock.MagicMock()
         fake.ensure_can_control.return_value = {"target": {"width": 1920, "height": 1080}}
         fake.capture_pil_image.return_value = Image.new("RGB", (1920, 1080), color=(40, 40, 50))
-        combat_info = {
-            "state": "combat",
-            "size": [1920, 1080],
-            "combat": {"in_combat": True, "auto_battle": False, "speed_2x": True},
-        }
         with tempfile.TemporaryDirectory() as td:
             stop_file = pathlib.Path(td) / "last_stop.json"
             args = types.SimpleNamespace(
-                max_steps=4,
-                max_minutes=1.0,
+                max_steps=len(states),
+                max_minutes=10.0,
                 interval_s=0.0,
                 no_skip=False,
                 dry_run=False,
                 stop_file=str(stop_file),
             )
             with (
-                mock.patch.object(pas, "classify_pc_state", return_value=combat_info),
+                mock.patch.object(pas, "classify_pc_state", side_effect=states),
                 mock.patch.object(pas.time, "sleep"),
-                mock.patch.object(pas.time, "monotonic", side_effect=[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]),
+                mock.patch.object(pas.time, "monotonic", side_effect=monotonic_values),
                 mock.patch.object(pas.obs_mod, "_get_ocr", side_effect=ImportError("no ocr")),
                 mock.patch("sys.stdout"),
             ):
                 rc = pas.run_loop(args, client=fake)
             self.assertEqual(rc, 0)
-            # Only clicked once despite 4 consecutive combat frames with auto_battle=False
-            self.assertEqual(fake.click_at.call_count, 1)
             self.assertTrue(stop_file.exists())
+        return fake
+
+    @staticmethod
+    def _combat_state(*, auto_battle: bool, speed_2x: bool) -> dict:
+        return {
+            "state": "combat",
+            "size": [1920, 1080],
+            "combat": {"in_combat": True, "auto_battle": auto_battle, "speed_2x": speed_2x},
+        }
+
+    @staticmethod
+    def _ui_state() -> dict:
+        return {
+            "state": "ui_or_dialogue",
+            "size": [1920, 1080],
+            "combat": {"in_combat": False},
+            "skip": {"found": False},
+            "confirm": {"found": False},
+        }
+
+    def test_combat_toggle_single_frame_does_not_click(self):
+        fake = self._run_combat_sequence(
+            [self._combat_state(auto_battle=False, speed_2x=True)],
+            [0.0, 1.0, 1.0],
+        )
+        fake.click_at.assert_not_called()
+        wait_calls = [c for c in fake.note.call_args_list if c.args and c.args[0] == "wait_combat"]
+        self.assertEqual(len(wait_calls), 1)
+        self.assertEqual(wait_calls[0].kwargs.get("reason"), "confirm_auto:1/2")
+
+    def test_combat_toggle_debounced(self):
+        # 2 consecutive frames trigger 1 click; ui_or_dialogue flicker + 2 more combat frames within 15s do not re-click
+        states = [
+            self._combat_state(auto_battle=False, speed_2x=True),  # streak 1 -> wait
+            self._combat_state(auto_battle=False, speed_2x=True),  # streak 2 -> click
+            self._combat_state(auto_battle=False, speed_2x=True),  # cooldown -> wait
+            self._ui_state(),                                       # resets streak, keeps cooldown
+            self._combat_state(auto_battle=False, speed_2x=True),  # streak 1 -> wait
+            self._combat_state(auto_battle=False, speed_2x=True),  # streak 2, still in 15s cooldown -> wait
+        ]
+        # deadline + per-step (deadline check + optional combat now_mono)
+        mono = [0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 5.0, 5.0, 6.0, 6.0]
+        fake = self._run_combat_sequence(states, mono)
+        self.assertEqual(fake.click_at.call_count, 1)
+        expected_auto = ui_coords.ref_to_client(*ui_coords.get_ui_point("combat_auto_battle", (2305, 70)), 1920, 1080)
+        self.assertEqual(fake.click_at.call_args.args[:2], expected_auto)
+        wait_reasons = [c.kwargs.get("reason") for c in fake.note.call_args_list if c.args and c.args[0] == "wait_combat"]
+        self.assertEqual(wait_reasons, ["confirm_auto:1/2", "cooldown_auto:14.0s", "confirm_auto:1/2", "cooldown_auto:11.0s"])
+
+    def test_combat_auto_battle_true_resets_streak(self):
+        states = [
+            self._combat_state(auto_battle=False, speed_2x=True),  # streak 1 -> wait
+            self._combat_state(auto_battle=True, speed_2x=True),   # resets streak -> wait
+            self._combat_state(auto_battle=False, speed_2x=True),  # streak 1 again -> wait
+        ]
+        mono = [0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0]
+        fake = self._run_combat_sequence(states, mono)
+        fake.click_at.assert_not_called()
+
+        states_plus_one = states + [self._combat_state(auto_battle=False, speed_2x=True)]
+        mono_plus_one = mono + [4.0, 4.0]
+        fake2 = self._run_combat_sequence(states_plus_one, mono_plus_one)
+        self.assertEqual(fake2.click_at.call_count, 1)
+
+    def test_combat_speed_2x_confirm_and_cooldown(self):
+        self.assertEqual(pas.COMBAT_TOGGLE_COOLDOWN_S, 15.0)
+        self.assertEqual(pas.COMBAT_TOGGLE_CONFIRM_FRAMES, 2)
+        states = [
+            self._combat_state(auto_battle=True, speed_2x=False),  # streak 1 -> wait
+            self._combat_state(auto_battle=True, speed_2x=True),   # reset -> wait
+            self._combat_state(auto_battle=True, speed_2x=False),  # streak 1 -> wait
+            self._combat_state(auto_battle=True, speed_2x=False),  # streak 2 -> click speed_2x
+            self._combat_state(auto_battle=True, speed_2x=False),  # cooldown -> wait
+            self._ui_state(),                                       # resets streak, keeps cooldown
+            self._combat_state(auto_battle=True, speed_2x=False),  # streak 1 -> wait
+            self._combat_state(auto_battle=True, speed_2x=False),  # streak 2, still in cooldown -> wait
+        ]
+        mono = [0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0, 5.0, 6.0, 7.0, 7.0, 8.0, 8.0]
+        fake = self._run_combat_sequence(states, mono)
+        self.assertEqual(fake.click_at.call_count, 1)
+        expected_speed = ui_coords.ref_to_client(*ui_coords.get_ui_point("combat_speed_2x", (2180, 70)), 1920, 1080)
+        self.assertEqual(fake.click_at.call_args.args[:2], expected_speed)
+        wait_reasons = [c.kwargs.get("reason") for c in fake.note.call_args_list if c.args and c.args[0] == "wait_combat"]
+        self.assertEqual(wait_reasons, [
+            "confirm_speed:1/2",
+            None,
+            "confirm_speed:1/2",
+            "cooldown_speed:14.0s",
+            "confirm_speed:1/2",
+            "cooldown_speed:11.0s",
+        ])
 
 
 class TestPCAutoStoryStopHandoff(unittest.TestCase):
