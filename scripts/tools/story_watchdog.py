@@ -133,6 +133,7 @@ def run_watchdog(
     pid_file: pathlib.Path | str = DEFAULT_PID_FILE,
     notify_file: pathlib.Path | str = DEFAULT_NOTIFY_FILE,
     pid_writer: Callable[[dict[str, Any]], None] | None = None,
+    ensure_hud_fn: Callable[[], dict[str, Any]] | None = None,
 ) -> int:
     window_s = max(60.0, float(args.window_min)) * 60.0
     interval_s = max(1.0, float(args.interval_s))
@@ -223,6 +224,14 @@ def run_watchdog(
                                 start_hud=False,
                                 start_watchdog=False,
                             )
+                            # The watchdog itself usually sits in a non-interactive
+                            # session: re-ensure the HUD via the session-aware spawn
+                            # channel, but only when no HUD process is alive.
+                            hud_res: dict[str, Any] | None = None
+                            try:
+                                hud_res = ensure_hud_fn() if ensure_hud_fn is not None else ctl.ensure_hud_running()
+                            except Exception as exc:
+                                hud_res = {"ok": False, "error": str(exc)[:200]}
                             ctl.append_watchdog_log(
                                 log_file,
                                 {
@@ -231,6 +240,7 @@ def run_watchdog(
                                     "resume_count": len(resume_times),
                                     "ok": bool(res.get("ok")),
                                     "error": None if res.get("ok") else str(res.get("error"))[:200],
+                                    "hud": hud_res,
                                     "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
                                 },
                             )

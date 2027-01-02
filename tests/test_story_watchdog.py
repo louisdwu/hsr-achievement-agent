@@ -112,13 +112,16 @@ class TestWatchdogRunLoop(unittest.TestCase):
         defaults.update(overrides)
         return types.SimpleNamespace(**defaults)
 
-    def _run_two_iterations(self, args, *, lister, stop_file, log_file, manual_flag, notify_file, pid_file, client):
+    def _run_two_iterations(self, args, *, lister, stop_file, log_file, manual_flag, notify_file, pid_file, client, ensure_hud_fn=None):
         calls = {"n": 0}
 
         def sleep_fn(_s):
             calls["n"] += 1
             if calls["n"] >= 2:
                 raise KeyboardInterrupt
+
+        if ensure_hud_fn is None:
+            ensure_hud_fn = lambda: {"ok": True, "skipped": "stub"}  # noqa: E731
 
         with mock.patch.object(ctl, "start_auto_story", return_value={"ok": True, "pid": 9999}) as start_mock:
             wd.run_watchdog(
@@ -132,6 +135,7 @@ class TestWatchdogRunLoop(unittest.TestCase):
                 manual_flag_file=manual_flag,
                 pid_file=pid_file,
                 notify_file=notify_file,
+                ensure_hud_fn=ensure_hud_fn,
             )
         return start_mock
 
@@ -249,6 +253,7 @@ class TestWatchdogRunLoop(unittest.TestCase):
                     log_file=log_file,
                     manual_flag_file=root / "manual_stop.flag",
                     pid_file=root / "story_watchdog.pid",
+                    ensure_hud_fn=lambda: {"ok": True, "skipped": "stub"},
                 )
 
             events = [e.get("event") for e in self._read_log(log_file)]
@@ -275,6 +280,95 @@ class TestWatchdogSendNote(unittest.TestCase):
             self.assertEqual(data["caller"], "hsr-agent/story_watchdog")
             self.assertEqual(data["decision"], "auto_story stopped")
             self.assertEqual(data["extra"]["steps_run"], 3)
+
+
+class TestWatchdogHudEnsure(unittest.TestCase):
+    def test_auto_resume_ensures_hud_and_logs_result(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            stop_file = root / "last_stop.json"
+            stop_file.write_text(json.dumps({"timestamp": "t2", "reason": "stall", "ok": False}), encoding="utf-8")
+            log_file = root / "pc_auto_story.log"
+            client = mock.MagicMock()
+            lister = mock.MagicMock(side_effect=[[], []])
+            ensure_calls: list[list[str]] = []
+
+            def fake_ensure(**kwargs):
+                ensure_calls.append(kwargs)
+                return {"ok": True, "spawn_method": "schtasks", "channel": "schtasks"}
+
+            calls = {"n": 0}
+
+            def sleep_fn(_s):
+                calls["n"] += 1
+                if calls["n"] >= 2:
+                    raise KeyboardInterrupt
+
+            args = types.SimpleNamespace(
+                interval_s=10.0, max_resumes=5, window_min=30.0, resume_max_steps=400, resume_max_minutes=40.0
+            )
+            with mock.patch.object(ctl, "start_auto_story", return_value={"ok": True, "pid": 7}):
+                wd.run_watchdog(
+                    args,
+                    process_lister=lister,
+                    sleep_fn=sleep_fn,
+                    now_fn=lambda: 1000.0,
+                    client=client,
+                    stop_file=stop_file,
+                    log_file=log_file,
+                    manual_flag_file=root / "manual_stop.flag",
+                    pid_file=root / "story_watchdog.pid",
+                    notify_file=root / "agent_notify.json",
+                    ensure_hud_fn=fake_ensure,
+                )
+
+            self.assertEqual(len(ensure_calls), 1)
+            entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+            resume_entry = next(e for e in entries if e.get("event") == "auto_resume")
+            self.assertTrue(resume_entry["hud"]["ok"])
+            self.assertEqual(resume_entry["hud"]["spawn_method"], "schtasks")
+
+    def test_ensure_hud_failure_does_not_break_watchdog(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            stop_file = root / "last_stop.json"
+            stop_file.write_text(json.dumps({"timestamp": "t3", "reason": "boom", "ok": False}), encoding="utf-8")
+            log_file = root / "pc_auto_story.log"
+            client = mock.MagicMock()
+            lister = mock.MagicMock(side_effect=[[], []])
+
+            def bad_ensure(**kwargs):
+                raise RuntimeError("hud spawn failed")
+
+            calls = {"n": 0}
+
+            def sleep_fn(_s):
+                calls["n"] += 1
+                if calls["n"] >= 2:
+                    raise KeyboardInterrupt
+
+            args = types.SimpleNamespace(
+                interval_s=10.0, max_resumes=5, window_min=30.0, resume_max_steps=400, resume_max_minutes=40.0
+            )
+            with mock.patch.object(ctl, "start_auto_story", return_value={"ok": True, "pid": 7}):
+                wd.run_watchdog(
+                    args,
+                    process_lister=lister,
+                    sleep_fn=sleep_fn,
+                    now_fn=lambda: 1000.0,
+                    client=client,
+                    stop_file=stop_file,
+                    log_file=log_file,
+                    manual_flag_file=root / "manual_stop.flag",
+                    pid_file=root / "story_watchdog.pid",
+                    notify_file=root / "agent_notify.json",
+                    ensure_hud_fn=bad_ensure,
+                )
+
+            entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+            resume_entry = next(e for e in entries if e.get("event") == "auto_resume")
+            self.assertFalse(resume_entry["hud"]["ok"])
+            self.assertIn("hud spawn failed", resume_entry["hud"]["error"])
 
 
 if __name__ == "__main__":

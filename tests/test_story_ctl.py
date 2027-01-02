@@ -7,6 +7,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from typing import Any
 from unittest import mock
 
 from PIL import Image
@@ -312,6 +313,7 @@ class TestStoryCtlLifecycleAndNeutral(unittest.TestCase):
                 stopper_fn=stopper,
                 manual_flag_file=pathlib.Path(td) / "manual_stop.flag",
                 state_file=pathlib.Path(td) / "story_state.json",
+                schtasks_cleanup_fn=lambda: {"ok": True, "skipped": "stub"},
             )
         self.assertTrue(res["ok"])
         self.assertEqual(res["stopped_pids"], [666])
@@ -334,6 +336,7 @@ class TestStoryCtlLifecycleAndNeutral(unittest.TestCase):
                 stopper_fn=stopper,
                 manual_flag_file=root / "manual_stop.flag",
                 state_file=root / "story_state.json",
+                schtasks_cleanup_fn=lambda: {"ok": True, "skipped": "stub"},
             )
             self.assertTrue(res["ok"])
             self.assertEqual(res["stopped_pids"], [111, 333, 222])
@@ -376,6 +379,7 @@ class TestStoryCtlLifecycleAndNeutral(unittest.TestCase):
                     watchdog_pid_file=root / "story_watchdog.pid",
                     watchdog_log_file=root / "story_watchdog.log",
                     hud_log_file=root / "story_hud.log",
+                    hud_spawn_channel="popen",
                 )
             self.assertTrue(res["ok"])
             self.assertEqual(res["pid"], 4242)
@@ -525,6 +529,179 @@ class TestStoryCtlLifecycleAndNeutral(unittest.TestCase):
             self.assertEqual(res_wmi["pid"], 54321)
             self.assertEqual(res_wmi["spawn_method"], "wmi_create")
             wmi_mock.assert_called_once()
+
+
+class TestHudSpawnChannel(unittest.TestCase):
+    def test_non_interactive_sessions_prefer_schtasks(self):
+        # SSH / services sit in session 0; RDP sub-desktops differ from console too.
+        self.assertEqual(ctl.decide_hud_spawn_channel(os_name="nt", session_id=0, console_session_id=1), "schtasks")
+        self.assertEqual(ctl.decide_hud_spawn_channel(os_name="nt", session_id=4, console_session_id=1), "schtasks")
+
+    def test_interactive_console_session_uses_popen(self):
+        self.assertEqual(ctl.decide_hud_spawn_channel(os_name="nt", session_id=1, console_session_id=1), "popen")
+
+    def test_unknown_sessions_fail_safe_to_schtasks(self):
+        self.assertEqual(ctl.decide_hud_spawn_channel(os_name="nt", session_id=None, console_session_id=1), "schtasks")
+        self.assertEqual(ctl.decide_hud_spawn_channel(os_name="nt", session_id=1, console_session_id=None), "schtasks")
+        self.assertEqual(ctl.decide_hud_spawn_channel(os_name="nt", session_id=None, console_session_id=None), "schtasks")
+
+    def test_non_windows_uses_popen(self):
+        self.assertEqual(ctl.decide_hud_spawn_channel(os_name="Linux", session_id=0, console_session_id=None), "popen")
+
+    def test_auto_helpers_return_sensible_values_on_this_host(self):
+        sid = ctl.current_session_id()
+        csid = ctl.console_session_id()
+        if ctl.os.name != "nt":
+            self.assertIsNone(sid)
+            self.assertIsNone(csid)
+        else:
+            self.assertIsInstance(sid, int)
+            self.assertIsInstance(csid, int)
+
+
+class TestHudSchtasksSpawn(unittest.TestCase):
+    def test_spawn_hud_via_schtasks_creates_and_runs(self):
+        calls: list[list[str]] = []
+
+        def run_fn(argv, **kwargs):
+            calls.append(list(argv))
+            return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+        res = ctl.spawn_hud_via_schtasks(["python.exe", "story_hud.py"], run_fn=run_fn)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["spawn_method"], "schtasks")
+        self.assertEqual(len(calls), 2)
+        create_args = calls[0]
+        self.assertEqual(create_args[0], "schtasks")
+        self.assertEqual(create_args[1], "/Create")
+        self.assertIn("/IT", create_args)
+        self.assertIn("/ST", create_args)
+        self.assertEqual(calls[1], ["schtasks", "/Run", "/TN", "StoryHUD"])
+        tr_value = create_args[create_args.index("/TR") + 1]
+        self.assertTrue(tr_value.startswith('"') and tr_value.endswith('"'))
+        self.assertIn("story_hud.py", tr_value)
+
+    def test_spawn_hud_via_schtasks_reports_run_failure(self):
+        def run_fn(argv, **kwargs):
+            rc = 2 if argv[1] == "/Run" else 0
+            return mock.MagicMock(returncode=rc, stdout="", stderr="task gone")
+
+        res = ctl.spawn_hud_via_schtasks(["python.exe", "story_hud.py"], run_fn=run_fn)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["run_rc"], 2)
+
+    def test_cleanup_hud_schtasks_skips_when_task_missing(self):
+        calls: list[list[str]] = []
+
+        def run_fn(argv, **kwargs):
+            calls.append(list(argv))
+            return mock.MagicMock(returncode=1, stdout="", stderr="ERROR: The system cannot find the file")
+
+        res = ctl.cleanup_hud_schtasks(run_fn=run_fn)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["skipped"], "task-not-found")
+        self.assertEqual(len(calls), 1)
+
+    def test_cleanup_hud_schtasks_ends_and_deletes_when_present(self):
+        calls: list[list[str]] = []
+
+        def run_fn(argv, **kwargs):
+            calls.append(list(argv))
+            return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+        res = ctl.cleanup_hud_schtasks(run_fn=run_fn)
+        self.assertTrue(res["ok"])
+        self.assertEqual(["schtasks", "/End", "/TN", "StoryHUD"], calls[1])
+        self.assertEqual(["schtasks", "/Delete", "/TN", "StoryHUD", "/F"], calls[2])
+
+
+class TestEnsureHudRunning(unittest.TestCase):
+    def test_no_spawn_when_hud_already_running(self):
+        spawned: list[list[str]] = []
+        res = ctl.ensure_hud_running(
+            hud_process_lister=lambda: [{"pid": 42, "name": "python.exe", "cmdline": "python story_hud.py"}],
+            popen_fn=mock.MagicMock(),
+            schtasks_fn=lambda cmd: spawned.append(cmd) or {"ok": True},
+        )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["already_running"])
+        self.assertEqual(res["pid"], 42)
+        self.assertEqual(spawned, [])
+
+    def test_empty_list_triggers_schtasks_channel(self):
+        res = ctl.ensure_hud_running(
+            hud_process_lister=lambda: [],
+            channel="schtasks",
+            schtasks_fn=lambda cmd: {"ok": True, "spawn_method": "schtasks"},
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["channel"], "schtasks")
+        self.assertEqual(res["spawn_method"], "schtasks")
+
+    def test_schtasks_error_is_contained(self):
+        def bad_schtasks(cmd):
+            raise RuntimeError("schtasks blew up")
+
+        res = ctl.ensure_hud_running(
+            hud_process_lister=lambda: [],
+            channel="schtasks",
+            schtasks_fn=bad_schtasks,
+        )
+        self.assertFalse(res["ok"])
+        self.assertIn("schtasks blew up", res["error"])
+
+    def test_explicit_popen_channel_uses_popen_fn(self):
+        with tempfile.TemporaryDirectory() as td:
+            proc = mock.MagicMock()
+            proc.pid = 31337
+            popen = mock.MagicMock(return_value=proc)
+            res = ctl.ensure_hud_running(
+                hud_process_lister=lambda: [],
+                channel="popen",
+                popen_fn=popen,
+                hud_log_file=pathlib.Path(td) / "story_hud.log",
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["pid"], 31337)
+            self.assertEqual(res["channel"], "popen")
+            cmd = popen.call_args.args[0]
+            self.assertTrue(str(cmd[1]).endswith("story_hud.py"))
+
+    def test_start_passes_channel_through(self):
+        fake_cli = mock.MagicMock()
+        fake_cli.status.return_value = {"ok": True, "input_enabled": True, "target": {"pid": 1}}
+        proc = mock.MagicMock()
+        proc.pid = 1234
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            captured: dict[str, Any] = {}
+
+            def fake_ensure(**kwargs):
+                captured.update(kwargs)
+                return {"ok": True, "pid": 5150, "channel": "schtasks", "spawn_method": "schtasks"}
+
+            with mock.patch.object(ctl, "ensure_hud_running", side_effect=fake_ensure):
+                res = ctl.start_auto_story(
+                    client=fake_cli,
+                    pid_file=root / "story_ctl.pid",
+                    log_file=root / "pc_auto_story.log",
+                    process_lister=lambda: [],
+                    hud_process_lister=lambda: [],
+                    watchdog_process_lister=lambda: [],
+                    popen_fn=mock.MagicMock(return_value=proc),
+                    manual_flag_file=root / "manual_stop.flag",
+                    state_file=root / "story_state.json",
+                    watchdog_pid_file=root / "story_watchdog.pid",
+                    watchdog_log_file=root / "story_watchdog.log",
+                    hud_log_file=root / "story_hud.log",
+                    hud_spawn_channel="schtasks",
+                    schtasks_fn=lambda cmd: {"ok": True},
+                )
+        self.assertTrue(res["ok"])
+        self.assertEqual(captured.get("channel"), "schtasks")
+        self.assertEqual(res["hud"]["channel"], "schtasks")
+        self.assertEqual(res["hud_pid"], 5150)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -931,6 +931,156 @@ def _spawn_detached(
     return int(proc.pid), "popen"
 
 
+def current_session_id() -> int | None:
+    """Session id of the calling process on Windows (None elsewhere / on failure)."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        sid = ctypes.c_ulong(0)
+        if kernel32.ProcessIdToSessionId(kernel32.GetCurrentProcessId(), ctypes.byref(sid)):
+            return int(sid.value)
+    except Exception:
+        pass
+    return None
+
+
+def console_session_id() -> int | None:
+    """Session id of the interactive console (main desktop) on Windows."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        value = ctypes.windll.kernel32.WTSGetActiveConsoleSessionId() & 0xFFFFFFFF
+        if value == 0xFFFFFFFF:
+            return None
+        return int(value)
+    except Exception:
+        return None
+
+
+STORY_HUD_TASK_NAME = "StoryHUD"
+
+
+def decide_hud_spawn_channel(
+    *,
+    os_name: str,
+    session_id: int | None,
+    console_session_id: int | None,
+) -> str:
+    """Pure decision: 'popen' only when running inside the interactive console session.
+
+    From SSH / services we sit in session 0 (or another session that differs from
+    the console session); a popen/WMI spawn there is invisible. Launching via an
+    interactive (`/IT`) scheduled task instead lands the HUD on the main desktop.
+    """
+    if os_name != "nt":
+        return "popen"
+    if session_id is None or console_session_id is None:
+        return "schtasks"
+    return "popen" if int(session_id) == int(console_session_id) else "schtasks"
+
+
+def build_hud_schtasks_args(cmd: list[str], *, task_name: str = STORY_HUD_TASK_NAME) -> list[str]:
+    """schtasks /Create arguments for the interactive one-shot StoryHUD task."""
+    tr_value = f'"{subprocess.list2cmdline(cmd)}"'
+    return ["/Create", "/TN", task_name, "/TR", tr_value, "/SC", "ONCE", "/ST", "23:59", "/IT", "/F"]
+
+
+def spawn_hud_via_schtasks(
+    cmd: list[str],
+    *,
+    task_name: str = STORY_HUD_TASK_NAME,
+    run_fn: Callable[..., Any] = subprocess.run,
+) -> dict[str, Any]:
+    """Start story_hud.py through an interactive scheduled task (visible desktop)."""
+    if os.name != "nt":
+        return {"ok": False, "spawn_method": "schtasks", "error": "schtasks requires Windows"}
+    result: dict[str, Any] = {"ok": False, "spawn_method": "schtasks", "task": task_name}
+    try:
+        created = run_fn(["schtasks", *build_hud_schtasks_args(cmd, task_name=task_name)], capture_output=True, text=True, timeout=15.0)
+        result["create_rc"] = getattr(created, "returncode", -1)
+    except Exception as exc:
+        result["create_error"] = str(exc)[:200]
+        return result
+    try:
+        run_res = run_fn(["schtasks", "/Run", "/TN", task_name], capture_output=True, text=True, timeout=15.0)
+        result["run_rc"] = getattr(run_res, "returncode", -1)
+        result["stderr"] = str(getattr(run_res, "stderr", "") or "")[:200]
+        result["ok"] = result["run_rc"] == 0
+    except Exception as exc:
+        result["run_error"] = str(exc)[:200]
+    return result
+
+
+def cleanup_hud_schtasks(
+    *,
+    task_name: str = STORY_HUD_TASK_NAME,
+    run_fn: Callable[..., Any] = subprocess.run,
+) -> dict[str, Any]:
+    """Best-effort /End + /Delete of the StoryHUD task (only when it exists)."""
+    if os.name != "nt":
+        return {"ok": True, "skipped": "non-windows"}
+    try:
+        queried = run_fn(["schtasks", "/Query", "/TN", task_name], capture_output=True, text=True, timeout=15.0)
+        if getattr(queried, "returncode", 1) != 0:
+            return {"ok": True, "skipped": "task-not-found"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:200]}
+    out: dict[str, Any] = {"ok": True, "task": task_name}
+    try:
+        ended = run_fn(["schtasks", "/End", "/TN", task_name], capture_output=True, text=True, timeout=15.0)
+        out["end_rc"] = getattr(ended, "returncode", -1)
+    except Exception as exc:
+        out["end_error"] = str(exc)[:200]
+    try:
+        deleted = run_fn(["schtasks", "/Delete", "/TN", task_name, "/F"], capture_output=True, text=True, timeout=15.0)
+        out["delete_rc"] = getattr(deleted, "returncode", -1)
+        out["ok"] = out.get("delete_rc") == 0
+    except Exception as exc:
+        out["delete_error"] = str(exc)[:200]
+        out["ok"] = False
+    return out
+
+
+def ensure_hud_running(
+    *,
+    hud_process_lister: Callable[[], list[dict[str, Any]] | None] | None = list_hud_processes,
+    channel: str | None = None,
+    popen_fn: Callable[..., Any] = subprocess.Popen,
+    schtasks_fn: Callable[..., dict[str, Any]] = spawn_hud_via_schtasks,
+    hud_log_file: pathlib.Path | str = DEFAULT_HUD_LOG_FILE,
+) -> dict[str, Any]:
+    """Make sure a HUD instance exists: only spawn when no process is found.
+
+    `channel` None -> auto-detect: non-interactive session -> schtasks, else popen.
+    Pass `hud_process_lister=None` when the caller already checked for live HUDs.
+    """
+    procs = hud_process_lister() if hud_process_lister is not None else None
+    if procs:
+        return {"ok": True, "already_running": True, "pid": (procs[0] or {}).get("pid"), "channel": None}
+    if channel is None:
+        channel = decide_hud_spawn_channel(
+            os_name=os.name, session_id=current_session_id(), console_session_id=console_session_id()
+        )
+    cmd = [sys.executable, str(STORY_HUD_PATH)]
+    if channel == "schtasks":
+        try:
+            res = schtasks_fn(cmd)
+        except Exception as exc:
+            res = {"ok": False, "spawn_method": "schtasks", "error": str(exc)[:200]}
+        res.setdefault("channel", channel)
+        return res
+    try:
+        pid, method = _spawn_detached(cmd, log_path=pathlib.Path(hud_log_file), cwd=ROOT_DIR, popen_fn=popen_fn)
+        return {"ok": pid is not None, "pid": pid, "spawn_method": method, "channel": channel}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:200], "channel": channel}
+
+
 def start_auto_story(
     *,
     client: pcb.PCBridgeClient | None = None,
@@ -955,6 +1105,8 @@ def start_auto_story(
     watchdog_pid_file: pathlib.Path | str = DEFAULT_WATCHDOG_PID_FILE,
     watchdog_log_file: pathlib.Path | str = DEFAULT_WATCHDOG_LOG_FILE,
     hud_log_file: pathlib.Path | str = DEFAULT_HUD_LOG_FILE,
+    hud_spawn_channel: str | None = None,
+    schtasks_fn: Callable[..., dict[str, Any]] = spawn_hud_via_schtasks,
 ) -> dict[str, Any]:
     bridge = summarize_bridge_status(client=client, host=host, port=port)
     if not bridge.get("ok"):
@@ -1025,15 +1177,18 @@ def start_auto_story(
             meta["hud_pid"] = hud_state[0].get("pid")
             meta["hud"] = {"ok": True, "already_running": True, "pid": hud_state[0].get("pid")}
         else:
-            hud_cmd = [sys.executable, str(STORY_HUD_PATH)]
-            try:
-                hud_pid, hud_method = _spawn_detached(
-                    hud_cmd, log_path=hud_log_file, cwd=ROOT_DIR, popen_fn=popen_fn
-                )
-                meta["hud_pid"] = hud_pid
-                meta["hud"] = {"ok": hud_pid is not None, "spawn_method": hud_method, "pid": hud_pid}
-            except Exception as exc:
-                meta["hud"] = {"ok": False, "error": str(exc)}
+            # Auto channel: non-interactive session -> schtasks /IT (visible desktop),
+            # interactive session -> detached popen (legacy behavior).
+            hud_res = ensure_hud_running(
+                hud_process_lister=None,
+                channel=hud_spawn_channel,
+                popen_fn=popen_fn,
+                schtasks_fn=schtasks_fn,
+                hud_log_file=hud_log_file,
+            )
+            meta["hud"] = hud_res
+            if isinstance(hud_res.get("pid"), int):
+                meta["hud_pid"] = int(hud_res["pid"])
     else:
         meta["hud"] = {"ok": None, "skipped": True}
 
@@ -1045,7 +1200,10 @@ def start_auto_story(
         else:
             try:
                 wd_res = start_watchdog_process(
-                    popen_fn=popen_fn, pid_file=watchdog_pid_file, log_file=watchdog_log_file
+                    popen_fn=popen_fn,
+                    pid_file=watchdog_pid_file,
+                    log_file=watchdog_log_file,
+                    process_lister=watchdog_process_lister,
                 )
                 meta["watchdog"] = wd_res
                 meta["watchdog_pid"] = wd_res.get("pid")
@@ -1092,6 +1250,7 @@ def stop_auto_story(
     stopper_fn: Callable[[int, float], bool] = _stop_pid_gracefully,
     manual_flag_file: pathlib.Path | str | None = DEFAULT_MANUAL_FLAG_FILE,
     state_file: pathlib.Path | str | None = DEFAULT_STATE_FILE,
+    schtasks_cleanup_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Stop `pc_auto_story.py` (+ HUD / watchdog) and send `neutral`.
 
@@ -1133,6 +1292,15 @@ def stop_auto_story(
     stopped += watchdog_result["stopped"] + hud_result["stopped"]
     failed += watchdog_result["failed"] + hud_result["failed"]
 
+    # Also end/delete the StoryHUD scheduled task, so the schtasks-spawned
+    # instance cannot be relaunched (or left registered) after a stop.
+    if schtasks_cleanup_fn is None:
+        schtasks_cleanup_fn = cleanup_hud_schtasks
+    try:
+        hud_schtasks_res = schtasks_cleanup_fn()
+    except Exception as exc:
+        hud_schtasks_res = {"ok": False, "error": str(exc)[:200]}
+
     try:
         if pid_path.is_file():
             pid_path.unlink()
@@ -1146,6 +1314,7 @@ def stop_auto_story(
         "failed_pids": failed,
         "stopped_watchdog_pids": watchdog_result["stopped"],
         "stopped_hud_pids": hud_result["stopped"],
+        "hud_schtasks": hud_schtasks_res,
         "manual_stop_flag": str(manual_flag_file) if manual_flag_file is not None else None,
         "neutral": neutral_res,
         "timestamp": _now_iso(),

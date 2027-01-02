@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""HUD overlay for `pc_auto_story.py` status (Windows tkinter, click-through).
+"""HUD status strip for `pc_auto_story.py` (Windows tkinter, click-through).
 
 ⚠️ 仅限本地使用，不允许提交上游 PR（local-only; DO NOT include in upstream PRs）。
 
-A borderless always-on-top semi-transparent tkinter window, by default centered
-on the top edge of the StarRail game window. Runs as a detached process
-(spawned by `story_ctl start`, or standalone:
+A borderless always-on-top semi-transparent tkinter strip. By default it sits
+at the bottom-center of the primary monitor's work area, just above the
+taskbar (`--anchor top` restores the old overlay on the top edge of the
+StarRail game window). Runs as a detached process (spawned by
+`story_ctl start` via a session-aware channel, or standalone:
 `python scripts/tools/story_hud.py`), refreshing every second from
 `cache/pc_bridge/story_state.json`:
 
@@ -14,7 +16,11 @@ on the top edge of the StarRail game window. Runs as a detached process
   - manual stop marker          -> red    已停止（人工）
   - no state file / watchdog off-> gray   监工未运行
 
-The window is WS_EX_LAYERED|WS_EX_TRANSPARENT so clicks pass through to the game.
+The strip is WS_EX_LAYERED|WS_EX_TRANSPARENT so clicks pass through, and a
+single line of short text (truncated with an ellipsis when too long).
+
+Single instance: guarded by the per-session named mutex `Local\\StoryHUD_Mutex`
+(see acquire_hud_mutex) — a second instance in the same session exits at once.
 """
 from __future__ import annotations
 
@@ -24,7 +30,7 @@ import json
 import pathlib
 import sys
 import time
-from typing import Any
+from typing import Any, Callable
 
 TOOLS_DIR = pathlib.Path(__file__).resolve().parent
 SCRIPTS_DIR = TOOLS_DIR.parent
@@ -53,7 +59,12 @@ HUD_COLORS = {
     "gray": "#9ca3af",
 }
 HUD_BG = "#101014"
-HUD_FONT = ("Microsoft YaHei UI", 20, "bold")
+# Slim strip pinned just above the taskbar (~28-36 px tall).
+HUD_FONT = ("Microsoft YaHei UI", 12, "bold")
+HUD_TEXT_MAX_LEN = 64
+HUD_MUTEX_NAME = r"Local\StoryHUD_Mutex"
+DEFAULT_ANCHOR = "bottom"
+HUD_FALLBACK_TASKBAR_H = 48
 
 
 def read_json_file(path: pathlib.Path | str) -> dict[str, Any] | None:
@@ -103,6 +114,12 @@ def _short(text: Any, limit: int = 42) -> str:
     return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
+def clamp_text(text: Any, limit: int = HUD_TEXT_MAX_LEN) -> str:
+    """Single-line short text: truncate with an ellipsis when too long."""
+    s = str(text or "").strip()
+    return s if len(s) <= limit else s[: limit - 1] + "…"
+
+
 def resolve_hud_view(
     *,
     state_payload: dict[str, Any] | None,
@@ -117,15 +134,15 @@ def resolve_hud_view(
         step = state_payload.get("step")
         step_lbl = str(step) if isinstance(step, (int, float)) else "-"
         action = _short(state_payload.get("action"))
-        return {"text": f"自动剧情中 · step {step_lbl} · {action}", "color": "green"}
+        return {"text": clamp_text(f"自动剧情中 · step {step_lbl} · {action}"), "color": "green"}
     if manual_stop:
-        return {"text": "已停止（人工）", "color": "red"}
+        return {"text": clamp_text("已停止（人工）"), "color": "red"}
     if state_payload is None or not watchdog_running:
-        return {"text": "监工未运行", "color": "gray"}
+        return {"text": clamp_text("监工未运行"), "color": "gray"}
     if isinstance(last_stop, dict) and not last_stop.get("ok", True):
         reason = _short(last_stop.get("reason") or "未知原因", 30)
-        return {"text": f"已自动停止：{reason}（监工恢复中）", "color": "orange"}
-    return {"text": "已停止", "color": "gray"}
+        return {"text": clamp_text(f"已自动停止：{reason}（监工恢复中）"), "color": "orange"}
+    return {"text": clamp_text("已停止"), "color": "gray"}
 
 
 def compute_view(
@@ -218,8 +235,133 @@ def _set_click_through(hwnd: int) -> bool:
         return False
 
 
-def build_and_run(*, refresh_s: float = 1.0, alpha: float = 0.85) -> None:  # pragma: no cover - GUI loop
-    """Create the tkinter overlay and run the 1s refresh loop (never returns)."""
+# --- Single instance guard (per-session named mutex) ---
+
+ERROR_ALREADY_EXISTS = 183
+
+
+def acquire_hud_mutex(
+    name: str = HUD_MUTEX_NAME,
+    *,
+    create_mutex_fn: Callable[[str], tuple[int, int]] | None = None,
+    close_fn: Callable[[int], None] | None = None,
+) -> int | None:
+    """Try to acquire the single-instance mutex; returns the handle, or None.
+
+    Uses the per-session `Local\\` namespace: this machine runs several sessions
+    (SSH/services in session 0, the main desktop in the console session). A
+    `Global\\` mutex held by an invisible session-0 stray could block the visible
+    desktop instance forever; `Local\\` guarantees at most one HUD per session —
+    which is exactly one visible instance on the main desktop — while stray
+    instances in other sessions remain collectable by the stop path.
+    """
+    import ctypes
+
+    if create_mutex_fn is None:
+        kernel32 = ctypes.WinDLL("kernel32.dll", use_last_error=True)
+
+        def create_mutex_fn(n: str) -> tuple[int, int]:
+            handle = kernel32.CreateMutexW(None, False, n)
+            return int(handle), int(ctypes.get_last_error())
+
+    if close_fn is None:
+        kernel32 = ctypes.WinDLL("kernel32.dll", use_last_error=True)
+
+        def close_fn(h: int) -> None:
+            kernel32.CloseHandle(h)
+
+    try:
+        handle, last_error = create_mutex_fn(name)
+    except Exception:
+        return None
+    if not handle:
+        return None
+    if last_error == ERROR_ALREADY_EXISTS:
+        try:
+            close_fn(handle)
+        except Exception:
+            pass
+        return None
+    return handle
+
+
+def release_hud_mutex(handle: int | None, *, release_fn: Callable[[int], None] | None = None) -> None:
+    """Release and close the mutex handle (best-effort; safe to call twice)."""
+    if not handle:
+        return
+    try:
+        if release_fn is not None:
+            release_fn(handle)
+            return
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32.dll", use_last_error=True)
+        kernel32.ReleaseMutex(handle)
+        kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+# --- Placement ---
+
+SPI_GETWORKAREA = 0x004F
+
+
+def primary_work_area() -> tuple[int, int, int, int] | None:
+    """(x, y, w, h) of the primary monitor work area (excludes the taskbar)."""
+    import ctypes
+
+    user32 = _user32()
+    if user32 is None:
+        return None
+
+    class _RECT(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+    rect = _RECT()
+    try:
+        if not user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
+            return None
+    except Exception:
+        return None
+    return (
+        int(rect.left),
+        int(rect.top),
+        max(1, int(rect.right - rect.left)),
+        max(1, int(rect.bottom - rect.top)),
+    )
+
+
+def compute_hud_position(
+    *,
+    anchor: str,
+    hud_w: int,
+    hud_h: int,
+    game_rect: tuple[int, int, int, int] | None,
+    screen: tuple[int, int] | None,
+    work_area: tuple[int, int, int, int] | None,
+) -> tuple[int, int]:
+    """Pure placement: bottom -> taskbar strip on the main desktop; top -> legacy overlay."""
+    hud_w = max(1, int(hud_w))
+    hud_h = max(1, int(hud_h))
+    if anchor == "bottom":
+        if work_area is not None:
+            wx, wy, ww, wh = work_area
+            return max(0, wx + (ww - hud_w) // 2), max(0, wy + wh - hud_h)
+        if screen is not None:
+            return max(0, (screen[0] - hud_w) // 2), max(0, screen[1] - hud_h - HUD_FALLBACK_TASKBAR_H)
+        return 40, 40
+    # anchor == "top": legacy behavior — top-center of the game window, else screen top.
+    if game_rect is not None:
+        gx, gy, gw, _gh = game_rect
+        return int(gx + (gw - hud_w) / 2), int(gy + 8)
+    if screen is not None:
+        return max(0, (screen[0] - hud_w) // 2), 8
+    return 40, 8
+
+
+def build_and_run(*, refresh_s: float = 1.0, alpha: float = 0.85, anchor: str = DEFAULT_ANCHOR) -> None:  # pragma: no cover - GUI loop
+    """Create the tkinter strip and run the 1s refresh loop (never returns)."""
     import tkinter as tk
 
     root = tk.Tk()
@@ -237,8 +379,8 @@ def build_and_run(*, refresh_s: float = 1.0, alpha: float = 0.85) -> None:  # pr
         font=HUD_FONT,
         fg=HUD_COLORS["gray"],
         bg=HUD_BG,
-        padx=18,
-        pady=8,
+        padx=14,
+        pady=5,
     )
     label.pack()
 
@@ -258,18 +400,16 @@ def build_and_run(*, refresh_s: float = 1.0, alpha: float = 0.85) -> None:  # pr
             label.configure(text=view["text"], fg=HUD_COLORS.get(view["color"], HUD_COLORS["gray"]))
             root.update_idletasks()
             w = max(1, root.winfo_reqwidth())
-            rect = find_game_window_rect()
-            if rect is not None:
-                left, top, gw, _gh = rect
-                x = int(left + (gw - w) / 2)
-                y = int(top + 8)
-            else:
-                scr = screen_size()
-                if scr is not None:
-                    x, y = max(0, (scr[0] - w) // 2), 8
-                else:
-                    x, y = 40, 8
-            root.geometry(f"+{max(0, x)}+{max(0, y)}")
+            h = max(1, root.winfo_reqheight())
+            pos = compute_hud_position(
+                anchor=anchor,
+                hud_w=w,
+                hud_h=h,
+                game_rect=find_game_window_rect(),
+                screen=screen_size(),
+                work_area=primary_work_area(),
+            )
+            root.geometry(f"+{max(0, pos[0])}+{max(0, pos[1])}")
         except Exception:
             pass
         root.after(max(100, int(refresh_s * 1000)), tick)
@@ -278,18 +418,35 @@ def build_and_run(*, refresh_s: float = 1.0, alpha: float = 0.85) -> None:  # pr
     root.mainloop()
 
 
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="pc_auto_story HUD overlay (local-only)")
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="pc_auto_story HUD strip (local-only)")
     ap.add_argument("--refresh-s", type=float, default=1.0)
     ap.add_argument("--alpha", type=float, default=0.85)
+    ap.add_argument(
+        "--anchor",
+        choices=("top", "bottom"),
+        default=DEFAULT_ANCHOR,
+        help="bottom = strip above the taskbar on the main desktop (default); top = legacy overlay on the game window",
+    )
     ap.add_argument("--print-once", action="store_true", help="Print the current view JSON and exit (no GUI)")
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
     if args.print_once:
         import json as _json
 
         print(_json.dumps(compute_view(), ensure_ascii=False))
         return 0
-    build_and_run(refresh_s=args.refresh_s, alpha=args.alpha)
+    mutex_handle = acquire_hud_mutex()
+    if mutex_handle is None:
+        print(f"story_hud: another instance already holds {HUD_MUTEX_NAME}; exiting.", file=sys.stderr)
+        return 2
+    try:
+        build_and_run(refresh_s=args.refresh_s, alpha=args.alpha, anchor=args.anchor)
+    finally:
+        release_hud_mutex(mutex_handle)
     return 0
 
 

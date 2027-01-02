@@ -178,5 +178,102 @@ class TestComputeView(unittest.TestCase):
             self.assertEqual(view3, {"text": "已停止（人工）", "color": "red"})
 
 
+class TestAnchorCli(unittest.TestCase):
+    def test_default_anchor_is_bottom(self):
+        args = hud.build_arg_parser().parse_args([])
+        self.assertEqual(args.anchor, "bottom")
+
+    def test_cli_accepts_top_and_bottom(self):
+        self.assertEqual(hud.build_arg_parser().parse_args(["--anchor", "top"]).anchor, "top")
+        self.assertEqual(hud.build_arg_parser().parse_args(["--anchor", "bottom"]).anchor, "bottom")
+
+    def test_cli_rejects_unknown_anchor(self):
+        with self.assertRaises(SystemExit):
+            hud.build_arg_parser().parse_args(["--anchor", "left"])
+
+
+class TestClampText(unittest.TestCase):
+    def test_short_text_unchanged(self):
+        self.assertEqual(hud.clamp_text("自动剧情中 · step 13"), "自动剧情中 · step 13")
+
+    def test_long_text_truncated_with_ellipsis(self):
+        out = hud.clamp_text("自动剧情中 · step 13 · " + "unstuck_peel(dir=R)" * 20, limit=64)
+        self.assertEqual(len(out), 64)
+        self.assertTrue(out.endswith("…"))
+
+    def test_running_view_is_clamped_to_single_line_limit(self):
+        view = hud.resolve_hud_view(
+            state_payload={"state": "world", "step": 13, "action": "unstuck_peel(" + "x" * 100 + ")"},
+            state_age_s_value=1.0,
+            manual_stop=False,
+            watchdog_running=True,
+            last_stop=None,
+        )
+        self.assertLessEqual(len(view["text"]), hud.HUD_TEXT_MAX_LEN)
+
+
+class TestComputeHudPosition(unittest.TestCase):
+    def test_bottom_pins_strip_above_taskbar_centered_on_work_area(self):
+        pos = hud.compute_hud_position(
+            anchor="bottom",
+            hud_w=400,
+            hud_h=32,
+            game_rect=None,
+            screen=(2560, 1440),
+            work_area=(0, 0, 2560, 1392),
+        )
+        self.assertEqual(pos, (1080, 1360))  # centered; bottom edge touches taskbar top
+
+    def test_bottom_falls_back_to_screen_minus_assumed_taskbar(self):
+        pos = hud.compute_hud_position(
+            anchor="bottom", hud_w=400, hud_h=32, game_rect=None, screen=(1920, 1080), work_area=None
+        )
+        self.assertEqual(pos, (760, 1080 - 32 - hud.HUD_FALLBACK_TASKBAR_H))
+
+    def test_bottom_degrades_to_fixed_offset_offline(self):
+        pos = hud.compute_hud_position(
+            anchor="bottom", hud_w=400, hud_h=32, game_rect=None, screen=None, work_area=None
+        )
+        self.assertEqual(pos, (40, 40))
+
+    def test_top_keeps_legacy_game_window_anchor(self):
+        pos = hud.compute_hud_position(
+            anchor="top", hud_w=200, hud_h=32, game_rect=(100, 50, 1920, 1080), screen=(2560, 1440), work_area=(0, 0, 2560, 1392)
+        )
+        self.assertEqual(pos, (100 + (1920 - 200) // 2, 58))
+
+    def test_top_falls_back_to_screen_top_when_game_absent(self):
+        pos = hud.compute_hud_position(
+            anchor="top", hud_w=200, hud_h=32, game_rect=None, screen=(2560, 1440), work_area=None
+        )
+        self.assertEqual(pos, (1180, 8))
+
+
+class TestHudMutex(unittest.TestCase):
+    def test_mutex_acquired_when_free(self):
+        handle = hud.acquire_hud_mutex(create_mutex_fn=lambda name: (1234, 0), close_fn=lambda h: None)
+        self.assertEqual(handle, 1234)
+
+    def test_mutex_refused_when_already_exists(self):
+        closed: list[int] = []
+        handle = hud.acquire_hud_mutex(create_mutex_fn=lambda name: (5678, hud.ERROR_ALREADY_EXISTS), close_fn=closed.append)
+        self.assertIsNone(handle)
+        self.assertEqual(closed, [5678], "second instance must close the dup handle and exit")
+
+    def test_mutex_refused_when_create_fails(self):
+        handle = hud.acquire_hud_mutex(create_mutex_fn=lambda name: (0, 5), close_fn=lambda h: None)
+        self.assertIsNone(handle)
+
+    def test_mutex_name_is_per_session_local_namespace(self):
+        self.assertTrue(hud.HUD_MUTEX_NAME.startswith("Local\\"))
+
+    def test_release_hud_mutex_is_safe_with_stubs(self):
+        released: list[int] = []
+        hud.release_hud_mutex(99, release_fn=released.append)
+        self.assertEqual(released, [99])
+        hud.release_hud_mutex(None, release_fn=released.append)
+        self.assertEqual(released, [99], "None handle must be a no-op")
+
+
 if __name__ == "__main__":
     unittest.main()
