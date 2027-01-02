@@ -46,7 +46,18 @@ HSR_BACKEND=pc_bridge python3 scripts/nav_ctrl.py click:960,540
 python3 scripts/tools/teleport.py --backend pc_bridge --anchor "奥帝购物中心"
 ```
 
-## 4. 协议与安全边界
+## 4. 一键启动器（Windows 子桌面双击推剧情）
+
+双击仓库根目录的 **`Start-HSR-Agent-Story.cmd`**（调用 `scripts/Start-HSR-Agent-Story.ps1`）：
+
+1. 若 `127.0.0.1:27191` 未监听，自动启动 `D:\Documents\Lumine2-9070GRE\Stelle.exe` 并等待最多 `90s` 拉起低配 `StarRail.exe` 与 `pc_bridge.py`；
+2. 校验 `input_enabled=true` 并打印当前游戏分辨率；
+3. 启动 **`scripts/tools/pc_auto_story.py`**（使用 `minimap_planner.py` A\* 避障寻路、PC 对话跳过/确认、战斗自动倍速、卡住优先 `teleport_via_quest_goto` 传送脱困，并将全部动作与决策写入 `audit_log.py`）；
+4. 关闭窗口或 `Ctrl+C` 时发送 `neutral` 释放按键，绝不强杀 `StarRail.exe`。
+
+> **分辨率说明**：`hsr-agent` 原生参考空间为 **`2560×1440`（16:9）**，`ui_coords.py` / `observe.py` / `teleport.py` / `pc_auto_story.py` 会按抓图实际尺寸自动等比缩放到任意 16:9 分辨率（包括子桌面低配 `1920×1080`）。原有的 `scripts/tools/auto_story.py` 仅适配 Android 手柄 `1280×720`，PC 子桌面请使用 `pc_auto_story.py` 或一键启动器。
+
+## 5. 协议与安全边界
 
 - **6 片 30 Hz 固定契约**：每个动作 batch 为 `200 ms`；`dx/dy ∈ [-10000, 10000]`、`wheel ∈ [-120, 120]`（`pc_bridge.py` 在 `plan_action` 中会将滚轮格数乘以 `120`，适配器已自动将 Win32 `±120` 单位归一为格数）。
 - **允许按键**：`W/A/S/D/SHIFT/F/E/Q/M/ESC/ENTER/TAB/1-4` 与 `LMB/RMB/MMB`；`SPACE/ALT/CTRL/WIN` 等受限键会被显式拒绝。

@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""PC child-session auto-story runner powered by `pc_bridge` + A* minimap planning.
+
+Reuses hsr-agent's native PC modules at ANY 16:9 resolution (1920x1080,
+2560x1440, 3840x2160) via `ui_coords.ref_to_client`:
+  - `backends.pc_bridge`: session-bound WGC capture + Win32 RPC input + audit `note`
+  - `observe`: PC minimap heading/camera, F-prompt, OCR, combat HUD state
+  - `minimap_planner`: A* centerline path planning around walls/corners
+  - `teleport`: cross-floor quest-goto teleport recovery when stuck
+
+All high-level actions, planning decisions, and stop reasons are reported to
+Lumine2-9070GRE's unified `audit_log.py` timeline via `pc_bridge.note(...)`.
+
+Usage:
+  HSR_BACKEND=pc_bridge python3 scripts/tools/pc_auto_story.py
+  HSR_BACKEND=pc_bridge python3 scripts/tools/pc_auto_story.py --max-minutes 30
+  HSR_BACKEND=pc_bridge python3 scripts/tools/pc_auto_story.py --dry-run --max-steps 5
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import pathlib
+import sys
+import time
+from typing import Any
+
+import cv2
+import numpy as np
+from PIL import Image
+
+TOOLS_DIR = pathlib.Path(__file__).resolve().parent
+SCRIPTS_DIR = TOOLS_DIR.parent
+for _p in (str(SCRIPTS_DIR), str(TOOLS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import observe as obs_mod  # noqa: E402
+import ui_coords  # noqa: E402
+from backends import nav_pc_bridge, pc_bridge as pcb  # noqa: E402
+import minimap_planner as mp  # noqa: E402
+import teleport as tp  # noqa: E402
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+# Calibrated in 1920x1080 PC client space, stored in 2560x1440 reference space
+# so `ui_coords.ref_to_client` scales accurately to 1080p / 1440p / 4K.
+SKIP_BTN_REF = (1944, 80)          # 1920x1080 -> (1458, 60)
+CONFIRM_BTN_REF = (1549, 1013)     # 1920x1080 -> (1162, 760)
+SKIP_SCORE_MIN = 0.55
+CONFIRM_STRIP_MIN = 195.0
+CONFIRM_TOP_MIN = 195.0
+CONFIRM_TOP_STD_MAX = 25.0
+WORLD_IOU_MIN = 0.35
+PLAN_SNAP_RADIUS = 24
+STALL_DELTA_MIN = 2.0
+MAX_STALL_STREAK = 4
+MAX_RECOVERIES = 3
+MAX_UI_STUCK = 8
+MAX_SKIP_CLICKS = 20
+
+# Pure-geometric 34x26 Sobel template for HSR dialogue `▶|` icon (1080p space).
+_SKIP_TEMPLATE_CACHE: np.ndarray | None = None
+
+
+def _get_skip_template() -> np.ndarray:
+    global _SKIP_TEMPLATE_CACHE
+    if _SKIP_TEMPLATE_CACHE is not None:
+        return _SKIP_TEMPLATE_CACHE
+    scale = 4
+    w, h = 34, 26
+    canvas = np.zeros((h * scale, w * scale), dtype=np.uint8)
+    tri = np.array([[6 * scale, 5 * scale], [6 * scale, 21 * scale], [20 * scale, 13 * scale]], dtype=np.int32)
+    cv2.fillConvexPoly(canvas, tri, 255)
+    cv2.rectangle(canvas, (23 * scale, 5 * scale), (27 * scale, 21 * scale), 255, -1)
+    small = cv2.resize(canvas, (w, h), interpolation=cv2.INTER_AREA).astype(np.float32)
+    gx = cv2.Sobel(small, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(small, cv2.CV_32F, 0, 1, ksize=3)
+    mag = cv2.magnitude(gx, gy)
+    mag -= float(mag.mean())
+    norm = float(np.linalg.norm(mag))
+    _SKIP_TEMPLATE_CACHE = mag / max(norm, 1e-6)
+    return _SKIP_TEMPLATE_CACHE
+
+
+def _to_1080p_bgr(im: Image.Image) -> np.ndarray:
+    rgb = np.array(im.convert("RGB"))
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    if bgr.shape[1] != 1920 or bgr.shape[0] != 1080:
+        bgr = cv2.resize(bgr, (1920, 1080), interpolation=cv2.INTER_AREA)
+    return bgr
+
+
+def detect_skip_button(im: Image.Image) -> dict[str, Any]:
+    w, h = im.size
+    bgr = _to_1080p_bgr(im)
+    gray = cv2.cvtColor(bgr[40:86, 1430:1490], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    mag = cv2.magnitude(gx, gy)
+    tpl = _get_skip_template()
+    th, tw = tpl.shape
+    best_score = -1.0
+    best_xy = (1442, 49)
+    for y in range(0, max(1, mag.shape[0] - th + 1)):
+        for x in range(0, max(1, mag.shape[1] - tw + 1)):
+            patch = mag[y : y + th, x : x + tw]
+            p = patch - float(patch.mean())
+            n = float(np.linalg.norm(p))
+            if n < 1e-5:
+                continue
+            score = float(np.sum((p / n) * tpl))
+            if score > best_score:
+                best_score = score
+                best_xy = (1430 + x, 40 + y)
+    off_ok = abs(best_xy[0] - 1442) <= 10 and abs(best_xy[1] - 49) <= 10
+    cx, cy = ui_coords.ref_to_client(SKIP_BTN_REF[0], SKIP_BTN_REF[1], w, h)
+    return {
+        "found": bool(off_ok and best_score >= SKIP_SCORE_MIN),
+        "score": round(best_score, 4),
+        "pos_1080p": list(best_xy),
+        "click_xy": [cx, cy],
+    }
+
+
+def detect_skip_confirm_dialog(im: Image.Image) -> dict[str, Any]:
+    w, h = im.size
+    bgr = _to_1080p_bgr(im)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    frame_std = float(np.std(gray))
+    strip = gray[740:780, 980:1340]
+    top = gray[300:360, 620:1300]
+    strip_mean = float(np.mean(strip))
+    top_mean = float(np.mean(top))
+    top_std = float(np.std(top))
+    found = (
+        frame_std >= 9.0
+        and strip_mean >= CONFIRM_STRIP_MIN
+        and top_mean >= CONFIRM_TOP_MIN
+        and top_std <= CONFIRM_TOP_STD_MAX
+    )
+    cx, cy = ui_coords.ref_to_client(CONFIRM_BTN_REF[0], CONFIRM_BTN_REF[1], w, h)
+    return {
+        "found": bool(found),
+        "strip_mean": round(strip_mean, 2),
+        "top_mean": round(top_mean, 2),
+        "top_std": round(top_std, 2),
+        "frame_std": round(frame_std, 2),
+        "click_xy": [cx, cy],
+    }
+
+
+def detect_minimap_gold_target(im: Image.Image) -> tuple[int, int] | None:
+    """Locate the golden quest diamond inside the minimap in normalized 200x200 space."""
+    mm_rgb = mp.crop_minimap_rgb(im)
+    hsv = cv2.cvtColor(mm_rgb, cv2.COLOR_RGB2HSV)
+    mask = cv2.inRange(hsv, np.array([15, 130, 170]), np.array([32, 255, 255]))
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    best = None
+    for cnt in cnts:
+        area = float(cv2.contourArea(cnt))
+        if not (12.0 <= area <= 450.0):
+            continue
+        m = cv2.moments(cnt)
+        if m["m00"] <= 0:
+            continue
+        cx = m["m10"] / m["m00"]
+        cy = m["m01"] / m["m00"]
+        dist = math.hypot(cx - mp.MM_CENTER[0], cy - mp.MM_CENTER[1])
+        if dist < 10.0 or dist > 95.0:
+            continue
+        if best is None or area > best[0]:
+            best = (area, (int(round(cx)), int(round(cy))))
+    return best[1] if best else None
+
+
+def classify_pc_state(im: Image.Image) -> dict[str, Any]:
+    hdg, iou = obs_mod.detect_minimap_heading(im)
+    cam, snr = obs_mod.detect_minimap_camera(im) if iou >= WORLD_IOU_MIN else (-1.0, 0.0)
+    combat = obs_mod.detect_combat_state(im, heading_iou=iou, ocr_sp=False)
+    has_f, f_ratio = obs_mod.detect_f_prompt(im)
+    confirm = detect_skip_confirm_dialog(im)
+    skip = detect_skip_button(im)
+
+    if confirm["found"]:
+        state = "dialogue_confirm"
+    elif combat.get("in_combat"):
+        state = "combat"
+    elif iou >= WORLD_IOU_MIN:
+        state = "world"
+    elif skip["found"]:
+        state = "dialogue_skip"
+    else:
+        state = "ui_or_dialogue"
+
+    return {
+        "state": state,
+        "size": list(im.size),
+        "heading_deg": round(hdg, 1),
+        "heading_iou": round(iou, 3),
+        "camera_deg": round(cam, 1),
+        "camera_snr": round(snr, 2),
+        "has_f": bool(has_f),
+        "f_ratio": round(f_ratio, 3),
+        "combat": combat,
+        "skip": skip,
+        "confirm": confirm,
+    }
+
+
+def _frame_delta(im_a: Image.Image | None, im_b: Image.Image) -> float:
+    if im_a is None:
+        return 999.0
+    a = np.array(im_a.resize((320, 180), Image.BILINEAR).convert("L"), dtype=np.float32)
+    b = np.array(im_b.resize((320, 180), Image.BILINEAR).convert("L"), dtype=np.float32)
+    return float(np.mean(np.abs(a - b)))
+
+
+def _emit(payload: dict[str, Any]) -> None:
+    print(json.dumps(payload, ensure_ascii=False), flush=True)
+
+
+def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
+    cli = client or pcb.PCBridgeClient(caller="hsr-agent/pc_auto_story")
+    px_per_deg = nav_pc_bridge.load_px_per_deg()
+    deadline = time.monotonic() + max(0.1, float(args.max_minutes)) * 60.0
+
+    if not args.dry_run:
+        st = cli.ensure_can_control()
+        w, h = int(st["target"]["width"]), int(st["target"]["height"])
+    else:
+        st = cli.status()
+        w, h = int(st["target"]["width"]), int(st["target"]["height"])
+    ok_ar, ratio = ui_coords.check_aspect_16_9(w, h)
+    cli.note(
+        "pc_auto_story start",
+        reason=f"res={w}x{h} ar={ratio:.3f} ok_16_9={ok_ar} dry_run={args.dry_run}",
+    )
+    _emit({"kind": "start", "backend": "pc_bridge", "resolution": [w, h], "aspect_16_9": ok_ar, "ratio": round(ratio, 3), "dry_run": args.dry_run})
+    if not ok_ar:
+        _emit({"kind": "stop", "reason": f"unsupported aspect ratio {w}x{h} ({ratio:.3f}); expected 16:9"})
+        return 2
+
+    prev_im: Image.Image | None = None
+    stall_streak = 0
+    ui_stuck = 0
+    skip_clicks = 0
+    recoveries = 0
+    stop_reason = "max-steps"
+
+    try:
+        for step in range(int(args.max_steps)):
+            if time.monotonic() >= deadline:
+                stop_reason = "max-minutes"
+                break
+
+            im = cli.capture_pil_image()
+            info = classify_pc_state(im)
+            delta = _frame_delta(prev_im, im)
+            prev_im = im
+            state = info["state"]
+            action_taken = "noop"
+
+            if args.dry_run:
+                _emit({"kind": "step", "step": step, "state": state, "delta": round(delta, 2), "action": "dry-run", "info": info})
+                continue
+
+            if state == "dialogue_confirm":
+                if skip_clicks >= MAX_SKIP_CLICKS:
+                    stop_reason = "max-skip-clicks"
+                    break
+                cx, cy = info["confirm"]["click_xy"]
+                cli.click_at(cx, cy, post_ms=1200)
+                skip_clicks += 1
+                ui_stuck = 0
+                stall_streak = 0
+                action_taken = f"click_confirm({cx},{cy})"
+                cli.note(action_taken, state=state, reason="dialogue skip confirm popup")
+
+            elif state == "dialogue_skip" and not args.no_skip:
+                if skip_clicks >= MAX_SKIP_CLICKS:
+                    stop_reason = "max-skip-clicks"
+                    break
+                cx, cy = info["skip"]["click_xy"]
+                cli.click_at(cx, cy, post_ms=1000)
+                skip_clicks += 1
+                ui_stuck = 0
+                stall_streak = 0
+                action_taken = f"click_skip({cx},{cy})"
+                cli.note(action_taken, state=state, reason=f"score={info['skip']['score']}")
+
+            elif state == "combat":
+                ui_stuck = 0
+                stall_streak = 0
+                cw, ch = im.size
+                comb = info["combat"]
+                if comb.get("auto_battle") is False:
+                    ax, ay = ui_coords.ref_to_client(*ui_coords.get_ui_point("combat_auto_battle", (2305, 70)), cw, ch)
+                    cli.click_at(ax, ay, post_ms=300)
+                    action_taken = f"enable_auto_battle({ax},{ay})"
+                elif comb.get("speed_2x") is False:
+                    sx, sy = ui_coords.ref_to_client(*ui_coords.get_ui_point("combat_speed_2x", (2180, 70)), cw, ch)
+                    cli.click_at(sx, sy, post_ms=300)
+                    action_taken = f"enable_speed_2x({sx},{sy})"
+                else:
+                    time.sleep(2.0)
+                    action_taken = "wait_combat"
+                cli.note(action_taken, state=state)
+
+            elif state == "world":
+                ui_stuck = 0
+                if info["has_f"]:
+                    f_txt = obs_mod.ocr_f_prompt_text(im) or ""
+                    blocked, kw = ui_coords.is_blocked_text(f_txt)
+                    if blocked:
+                        stop_reason = f"blocked-f-prompt:{kw}"
+                        cli.note("safety_stop", state=state, reason=stop_reason)
+                        break
+                    cli.key_hold("f", hold_ms=100, post_ms=600)
+                    action_taken = f"press_f({f_txt[:20]})"
+                    stall_streak = 0
+                    cli.note(action_taken, state=state, reason="interact prompt detected")
+                else:
+                    if delta < STALL_DELTA_MIN:
+                        stall_streak += 1
+                    else:
+                        stall_streak = 0
+
+                    if stall_streak >= MAX_STALL_STREAK:
+                        if recoveries >= MAX_RECOVERIES:
+                            stop_reason = "stall-limit"
+                            break
+                        recoveries += 1
+                        stall_streak = 0
+                        cli.note("recover_quest_goto", state=state, reason=f"stall attempt {recoveries}/{MAX_RECOVERIES}")
+                        rec = tp.teleport_via_quest_goto(backend="pc_bridge", pc_client=cli)
+                        if rec.get("ok"):
+                            action_taken = "teleport_quest_goto_ok"
+                        else:
+                            cli.key_hold("s", hold_ms=800, post_ms=150)
+                            nav_pc_bridge._turn_deg(cli, 110.0, px_per_deg)
+                            action_taken = f"unstuck_back_turn({rec.get('reason')})"
+                        cli.note(action_taken, state=state)
+                    else:
+                        target = detect_minimap_gold_target(im)
+                        desired_hdg = None
+                        plan_note = "no_target_forward"
+                        if target is not None:
+                            plan, _ = mp.plan_from_pil(im, target=target, snap_radius=PLAN_SNAP_RADIUS, render_diag=False)
+                            segs = plan.get("segments") or []
+                            if segs:
+                                desired_hdg = float(segs[0]["heading_deg"])
+                                plan_note = f"astar_hdg={desired_hdg:.1f}"
+                            else:
+                                ox = target[0] - mp.MM_CENTER[0]
+                                oy = target[1] - mp.MM_CENTER[1]
+                                desired_hdg = (math.degrees(math.atan2(ox, -oy)) + 360.0) % 360.0
+                                plan_note = f"fallback_hdg={desired_hdg:.1f}"
+                        if desired_hdg is not None:
+                            cur = info["camera_deg"] if info["camera_deg"] >= 0 and info["camera_snr"] >= 4.0 else info["heading_deg"]
+                            if cur >= 0:
+                                err = nav_pc_bridge._angle_diff_deg(cur, desired_hdg)
+                                if abs(err) > 12.0:
+                                    step_turn = max(-120.0, min(120.0, err * 0.7))
+                                    nav_pc_bridge._turn_deg(cli, step_turn, px_per_deg)
+                        cli.key_hold("w+shift", hold_ms=800, post_ms=150)
+                        action_taken = f"nav_sprint({plan_note})"
+                        cli.note(action_taken, state=state, reason=f"delta={delta:.2f} stall={stall_streak}")
+
+            else:
+                # ui_or_dialogue
+                if delta < 1.2:
+                    ui_stuck += 1
+                else:
+                    ui_stuck = 0
+                if ui_stuck >= MAX_UI_STUCK:
+                    stop_reason = "ui-stuck-limit"
+                    break
+                if ui_stuck >= 4:
+                    cli.key_hold("esc", hold_ms=100, post_ms=500)
+                    action_taken = "press_esc_unstick"
+                else:
+                    cli.key_hold("f", hold_ms=100, post_ms=450)
+                    action_taken = "press_f_advance"
+                cli.note(action_taken, state=state, reason=f"delta={delta:.2f} ui_stuck={ui_stuck}")
+
+            _emit({
+                "kind": "step",
+                "step": step,
+                "state": state,
+                "delta": round(delta, 2),
+                "action": action_taken,
+                "skip_clicks": skip_clicks,
+                "stall_streak": stall_streak,
+                "ui_stuck": ui_stuck,
+            })
+            if args.interval_s > 0:
+                time.sleep(float(args.interval_s))
+    finally:
+        if not args.dry_run:
+            try:
+                cli.neutral()
+            except Exception:
+                pass
+        cli.note("pc_auto_story stop", reason=stop_reason)
+
+    _emit({"kind": "stop", "reason": stop_reason, "skip_clicks": skip_clicks, "recoveries": recoveries})
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="PC child-session auto-story runner (pc_bridge + A* minimap planner)")
+    ap.add_argument("--host", default=None)
+    ap.add_argument("--port", type=int, default=None)
+    ap.add_argument("--max-steps", type=int, default=300)
+    ap.add_argument("--max-minutes", type=float, default=30.0)
+    ap.add_argument("--interval-s", type=float, default=0.1)
+    ap.add_argument("--no-skip", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    client = pcb.PCBridgeClient(host=args.host, port=args.port, caller="hsr-agent/pc_auto_story")
+    return run_loop(args, client=client)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

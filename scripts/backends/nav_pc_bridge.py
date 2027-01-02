@@ -135,7 +135,7 @@ def _move_loop(
                 im = client.capture_pil_image()
                 has_f, _ = obs_mod.detect_f_prompt(im)
                 if has_f:
-                    txt = obs_mod.read_f_prompt_text(im) if hasattr(obs_mod, "read_f_prompt_text") else ""
+                    txt = (obs_mod.ocr_f_prompt_text(im) or "") if hasattr(obs_mod, "ocr_f_prompt_text") else ""
                     ok, _ = _match_text_filter(txt, f_targets or ["*"], f_excludes or [])
                     if ok:
                         stopped = "F_PROMPT"
