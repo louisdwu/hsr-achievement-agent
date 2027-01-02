@@ -36,7 +36,7 @@ class TestPCAutoStoryScalingAndDetection(unittest.TestCase):
 
     def test_dry_run_and_aspect_guard(self):
         fake = mock.MagicMock()
-        fake.status.return_value = {"target": {"width": 1920, "height": 1080}}
+        fake.status.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
         fake.capture_pil_image.return_value = Image.new("RGB", (1920, 1080), color=(40, 40, 50))
         args = types.SimpleNamespace(max_steps=2, max_minutes=1.0, interval_s=0.0, no_skip=False, dry_run=True)
         with mock.patch("sys.stdout"):
@@ -48,7 +48,7 @@ class TestPCAutoStoryScalingAndDetection(unittest.TestCase):
 
         # Non-16:9 rejected cleanly
         fake2 = mock.MagicMock()
-        fake2.status.return_value = {"target": {"width": 1024, "height": 768}}
+        fake2.status.return_value = {"target": {"pid": 1234}, "details": {"width": 1024, "height": 768}}
         with mock.patch("sys.stdout"):
             rc2 = pas.run_loop(args, client=fake2)
         self.assertEqual(rc2, 2)

@@ -43,9 +43,6 @@ class FakeBridgeRPC:
             "exe": r"D:\Games\StarRail.exe",
             "desktop": "Default",
             "profile": "hsr_pc",
-            "origin": [0, 0],
-            "width": size[0],
-            "height": size[1],
         }
         self.input_enabled = input_enabled
         self.cursor = list(cursor)
@@ -66,7 +63,12 @@ class FakeBridgeRPC:
                 "target": self.target,
                 "input_enabled": self.input_enabled,
                 "held": [],
-                "details": {"cursor": list(self.cursor)},
+                "details": {
+                    "cursor": list(self.cursor),
+                    "origin": [0, 0],
+                    "width": self.size[0],
+                    "height": self.size[1],
+                },
             }
         if head == "snap":
             return {

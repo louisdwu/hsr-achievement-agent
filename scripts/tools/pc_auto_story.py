@@ -230,12 +230,11 @@ def run_loop(args, client: pcb.PCBridgeClient | None = None) -> int:
     px_per_deg = nav_pc_bridge.load_px_per_deg()
     deadline = time.monotonic() + max(0.1, float(args.max_minutes)) * 60.0
 
-    if not args.dry_run:
-        st = cli.ensure_can_control()
-        w, h = int(st["target"]["width"]), int(st["target"]["height"])
-    else:
-        st = cli.status()
-        w, h = int(st["target"]["width"]), int(st["target"]["height"])
+    st = cli.status() if args.dry_run else cli.ensure_can_control()
+    details = st.get("details") or {}
+    target = st.get("target") or {}
+    w = int(details["width"] if "width" in details else target["width"])
+    h = int(details["height"] if "height" in details else target["height"])
     ok_ar, ratio = ui_coords.check_aspect_16_9(w, h)
     cli.note(
         "pc_auto_story start",

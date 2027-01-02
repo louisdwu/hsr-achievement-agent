@@ -78,7 +78,9 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 $Status = $StatusJson | ConvertFrom-Json
-Write-Host "[hsr-agent] Connected: $($Status.target.width)x$($Status.target.height), input_enabled=$($Status.input_enabled), pid=$($Status.target.pid)"
+$Width = if ($null -ne $Status.details.width) { $Status.details.width } else { $Status.target.width }
+$Height = if ($null -ne $Status.details.height) { $Status.details.height } else { $Status.target.height }
+Write-Host "[hsr-agent] Connected: ${Width}x${Height}, input_enabled=$($Status.input_enabled), pid=$($Status.target.pid)"
 if (-not $DryRun -and -not $Status.input_enabled) {
     Write-Error "pc_bridge is running read-only (input_enabled=false). Enable input in Stelle.exe first."
     exit 1

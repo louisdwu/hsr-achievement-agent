@@ -242,8 +242,13 @@ class PCBridgeClient:
 
     def screen_size(self) -> tuple[int, int]:
         st = self.last_status or self.status()
-        t = st["target"]
-        return int(t["width"]), int(t["height"])
+        details = st.get("details") or {}
+        target = st.get("target") or {}
+        w = details.get("width", target.get("width"))
+        h = details.get("height", target.get("height"))
+        if w is None or h is None:
+            raise PCBridgeError("pc_bridge status missing details.width/height")
+        return int(w), int(h)
 
     def focus(self) -> dict[str, Any]:
         return self._rpc("focus")
