@@ -79,7 +79,7 @@ MAX_SKIP_CLICKS = 20
 COMBAT_TOGGLE_COOLDOWN_S = 15.0
 COMBAT_TOGGLE_CONFIRM_FRAMES = 2
 
-# Pure-geometric 34x26 Sobel template for HSR dialogue `▶|` icon (1080p space).
+# Pure-geometric 34x26 Sobel template for HSR dialogue hollow `▷|` icon (1080p space).
 _SKIP_TEMPLATE_CACHE: np.ndarray | None = None
 
 
@@ -90,9 +90,12 @@ def _get_skip_template() -> np.ndarray:
     scale = 4
     w, h = 34, 26
     canvas = np.zeros((h * scale, w * scale), dtype=np.uint8)
-    tri = np.array([[6 * scale, 5 * scale], [6 * scale, 21 * scale], [20 * scale, 13 * scale]], dtype=np.int32)
-    cv2.fillConvexPoly(canvas, tri, 255)
-    cv2.rectangle(canvas, (23 * scale, 5 * scale), (27 * scale, 21 * scale), 255, -1)
+    tri = np.array(
+        [[4 * scale, 3 * scale], [4 * scale, 22 * scale], [22 * scale, (25 * scale) // 2]],
+        dtype=np.int32,
+    )
+    cv2.polylines(canvas, [tri], True, 255, 2 * scale, lineType=cv2.LINE_AA)
+    cv2.rectangle(canvas, (27 * scale, 3 * scale), (29 * scale, 22 * scale), 255, -1)
     small = cv2.resize(canvas, (w, h), interpolation=cv2.INTER_AREA).astype(np.float32)
     gx = cv2.Sobel(small, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(small, cv2.CV_32F, 0, 1, ksize=3)

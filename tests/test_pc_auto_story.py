@@ -52,6 +52,25 @@ class TestPCAutoStoryScalingAndDetection(unittest.TestCase):
             self.assertFalse(pas.detect_skip_confirm_dialog(im)["found"])
             self.assertFalse(pas.detect_skip_button(im)["found"])
 
+    def test_detect_skip_button_matches_hollow_icon_and_rejects_line(self):
+        import cv2
+
+        for bg, fg in (((30, 35, 45), (220, 220, 220)), ((210, 215, 220), (80, 80, 80)), ((95, 100, 110), (175, 175, 175))):
+            arr = np.full((1080, 1920, 3), bg, dtype=np.uint8)
+            # Horizontal edge cutting across the icon (common background clutter)
+            arr[58:60, 1430:1490] = (150, 150, 150)
+            tri = np.array([[1447, 50], [1447, 69], [1465, 59]], dtype=np.int32)
+            cv2.polylines(arr, [tri], True, fg, 2, lineType=cv2.LINE_AA)
+            cv2.rectangle(arr, (1470, 50), (1472, 69), fg, -1)
+            res = pas.detect_skip_button(Image.fromarray(arr))
+            self.assertTrue(res["found"], msg=f"bg={bg} fg={fg} res={res}")
+            self.assertEqual(res["click_xy"], [1458, 60])
+
+        # Plain horizontal line across the ROI must not match
+        line_arr = np.full((1080, 1920, 3), 60, dtype=np.uint8)
+        line_arr[58:60, 1430:1490] = 200
+        self.assertFalse(pas.detect_skip_button(Image.fromarray(line_arr))["found"])
+
     def test_dry_run_and_aspect_guard(self):
         fake = mock.MagicMock()
         fake.status.return_value = {"target": {"pid": 1234}, "details": {"width": 1920, "height": 1080}}
